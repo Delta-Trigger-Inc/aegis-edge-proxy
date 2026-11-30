@@ -19,7 +19,7 @@ jobs:
         run: |
           python3 -m venv /tmp/proxy-tests
           /tmp/proxy-tests/bin/pip install -r requirements.txt pytest==9.1.1
-          /tmp/proxy-tests/bin/python -m pytest -q tests inbound/tests
+          /tmp/proxy-tests/bin/python -m pytest -q tests inbound/tests public_web/tests/test_public_web_configuration.py
       - name: Build pinned runtime
         run: docker build --build-arg SOURCE_REVISION="$GITHUB_SHA" -t aegis-proxy:test .
       - name: Real TLS and lifecycle tests without external network
@@ -30,3 +30,7 @@ jobs:
         run: |
           docker build --build-arg AEGIS_INBOUND_REVISION="$GITHUB_SHA" -f inbound/Dockerfile -t aegis-inbound:test .
           python3 inbound/tests/container_verify.py aegis-inbound:test
+      - name: Build and verify sender-domain HTTPS companion
+        run: |
+          docker build --build-arg SOURCE_REVISION="$GITHUB_SHA" -f public_web/Dockerfile -t aegis-public-web:test .
+          /tmp/proxy-tests/bin/python public_web/tests/container_verify.py aegis-public-web:test

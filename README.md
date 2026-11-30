@@ -35,3 +35,7 @@ Each deployment still needs its own commissioning test.
 
 No customer domains, credentials, private keys, recipient lists or Edge databases
 are included in this repository or its release assets.
+
+An optional [sender-domain HTTPS companion](public_web/README.md) serves branded
+click, unsubscribe and hosted-image URLs on the sending IP. It is a separate
+service with its own TLS certificates; SMTP egress behavior is unchanged.
