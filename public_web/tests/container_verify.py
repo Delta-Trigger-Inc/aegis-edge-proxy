@@ -34,7 +34,7 @@ def run(image):
     observed = []
     token = "a" * 43
     click = "b" * 64
-    asset = "asset_" + "c" * 32
+    asset = "asset_" + "c" * 24
 
     class Backend(BaseHTTPRequestHandler):
         def log_message(self, *args):
@@ -212,6 +212,8 @@ def run(image):
                 ("GET", "/edge/v1/audiences"),
                 ("POST", "/assets/" + asset),
                 ("GET", "/assets/../private"),
+                ("GET", "/assets/asset_" + "e" * 18),
+                ("GET", "/assets/asset_" + "e" * 32),
                 ("PUT", "/u/" + token),
             ):
                 assert request(method, path)[0] == 404

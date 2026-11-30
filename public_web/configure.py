@@ -102,7 +102,7 @@ https://{public_host} {{
     }}
     @asset {{
         method GET HEAD
-        path_regexp asset ^/assets/(asset_[a-f0-9]{{32}})$
+        path_regexp asset ^/assets/(asset_[a-f0-9]{{24}})$
     }}
     handle @read {{
         header Cache-Control "no-store, max-age=0"
