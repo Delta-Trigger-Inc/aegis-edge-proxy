@@ -1,0 +1,29 @@
+services:
+  public-web:
+    image: ${AEGIS_PUBLIC_IMAGE:?Set verified local image ID}
+    pull_policy: never
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    pids_limit: 128
+    mem_limit: 192m
+    cpus: "0.5"
+    ports:
+      - "${AEGIS_PUBLIC_BIND_IP:?Set the sending IP}:443:8443/tcp"
+    volumes:
+      - type: bind
+        source: ${AEGIS_PUBLIC_CONFIG:?Set absolute Caddyfile path}
+        target: /etc/aegis-public/Caddyfile
+        read_only: true
+      - public-web-data:/data
+      - public-web-config:/config
+    tmpfs:
+      - /tmp:size=8m,mode=1777,noexec,nosuid
+    logging:
+      driver: json-file
+      options: {max-size: "5m", max-file: "2"}
+volumes:
+  public-web-data:
+  public-web-config:
