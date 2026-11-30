@@ -74,7 +74,7 @@ receiver images, queues, routing and credentials are independent and unchanged.
 ## Verification
 
 ```sh
-python -m pytest tests inbound/tests public_web/tests/test_public_web_configuration.py -q
+python -m pytest tests inbound/tests public_web/tests -q
 docker build -f public_web/Dockerfile -t aegis-public-web:test .
 python public_web/tests/container_verify.py aegis-public-web:test
 ```
@@ -83,3 +83,28 @@ The runtime test uses synthetic certificates and host-loopback upstreams. It
 checks real TLS, confirmation GET versus unsubscribe POST, request-body and
 header handling, click redirects, tenant-bound image routing and denied paths.
 No provider/recipient endpoint is contacted. Both architectures run it in CI.
+
+## Hosts with ineffective Docker bridge NAT
+
+On some legacy DT13 hosts, Docker's nft POSTROUTING rule exists but does not
+translate bridge egress. The symptom is DNS/HTTPS timeout from the new container
+while host networking and inbound port mapping work. Confirm this condition
+before using `legacy_egress.py`; ordinary hosts do not need it.
+
+Run the helper as root with `--container aegis-public-<endpoint>`. It verifies the
+running companion's image title and single default-bridge interface, then adds
+only source-/32 legacy MASQUERADE rules for UDP/TCP 53 and TCP 443. Its unique
+comment identifies owned rules; rerunning reconciles a changed container address
+without modifying unrelated rules or host policies. `--remove` removes only its
+owned rules and works after the container has been removed.
+
+Keep a root-only firewall snapshot before first application. Install the exact
+reviewed helper under `/opt/aegis-public-web/legacy_egress.py`, and run it from a
+oneshot systemd service after/with `docker.service` and `network-online.target`,
+using `RemainAfterExit=yes`, `Restart=on-failure`, `RestartSec=5` and a bounded
+startup retry limit. Use the same command with `--remove` for `ExecStop` and
+`PartOf=docker.service` so Docker restarts recheck the container's current IP.
+After replacing this standalone container, restart its egress unit explicitly.
+Record the helper revision, container IP, owned rules and public HTTPS result.
+The helper adds no SMTP egress permission and never changes the existing
+host-networked mail containers.
