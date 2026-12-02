@@ -13,11 +13,48 @@ from pathlib import Path
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import ExtendedKeyUsageOID
+
+
+def validate_bundle(source):
+    """Validate retained trust and both leaf/key pairs before issuing replacements."""
+    source = Path(source)
+    ca_bytes = (source / "ca/ca.pem").read_bytes()
+    ca = x509.load_pem_x509_certificate(ca_bytes)
+    if not ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca:
+        raise ValueError("Issuer is not a CA")
+    if not ca.extensions.get_extension_for_class(x509.KeyUsage).value.key_cert_sign:
+        raise ValueError("Issuer cannot sign certificates")
+    expires = [ca.not_valid_after_utc]
+    for side, stem, purpose in (
+        ("edge", "client", ExtendedKeyUsageOID.CLIENT_AUTH),
+        ("proxy", "server", ExtendedKeyUsageOID.SERVER_AUTH),
+    ):
+        if (source / side / "ca.pem").read_bytes() != ca_bytes:
+            raise ValueError("Paired CA trust differs")
+        cert = x509.load_pem_x509_certificate((source / side / f"{stem}.pem").read_bytes())
+        cert.verify_directly_issued_by(ca)
+        key = serialization.load_pem_private_key(
+            (source / side / f"{stem}.key").read_bytes(), password=None
+        )
+        if cert.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        ) != key.public_key().public_bytes(
+            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+        ):
+            raise ValueError("Leaf private key mismatch")
+        if cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca or set(
+            cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
+        ) != {purpose}:
+            raise ValueError("Leaf certificate purpose invalid")
+        expires.append(cert.not_valid_after_utc)
+    return min(expires)
 
 
 def renew(source, output):
     os.umask(0o077)
     source = Path(source).resolve(strict=True)
+    validate_bundle(source)
     ca = x509.load_pem_x509_certificate((source / "ca/ca.pem").read_bytes())
     key = serialization.load_pem_private_key((source / "ca/ca.key").read_bytes(), password=None)
     now = datetime.now(UTC)
