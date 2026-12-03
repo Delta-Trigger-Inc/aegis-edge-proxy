@@ -23,6 +23,13 @@ Topology/identity/listener changes require restart. No administrative HTTP port 
 
 ## TLS renewal
 
+Production renewal belongs to the customer Edge, not an operator workstation.
+Install the Edge repository's `packaging/smtp-renewal` companion, dedicated
+forced-command SSH identity and root-only bundle custody. This applies to every
+deployment. `scripts/renewal_agent.py` is the scoped proxy-side deployment helper;
+`scripts/pair_admin.py` performs networkless issuance and authenticated probes that
+open no SMTP destination. The manual procedure below remains a recovery tool.
+
 On the trusted host holding the original complete bundle:
 
 ```sh
