@@ -31,6 +31,7 @@ def atomic_file(path, data):
     fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o640)
     with os.fdopen(fd, "wb") as stream:
         os.fchown(stream.fileno(), 0, 10001)
+        os.fchmod(stream.fileno(), 0o640)
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
@@ -144,6 +145,7 @@ class Agent:
         target = stage / desired
         target.mkdir(mode=0o750, exist_ok=True)
         os.chown(target, 0, 10001)
+        os.chmod(target, 0o750)
         for name in ("ca.pem", "proxy-signing.key", "edge-signing-public.pem"):
             atomic_file(target / name, (self.live / name).read_bytes())
         for name, data in files.items():

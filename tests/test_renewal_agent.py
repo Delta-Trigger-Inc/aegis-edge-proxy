@@ -1,5 +1,7 @@
 import base64
 import json
+import os
+import stat
 
 import pytest
 
@@ -47,3 +49,13 @@ def test_atomic_replacement_refuses_symlink_temporary(tmp_path):
     with pytest.raises(OSError):
         atomic_file(tmp_path / "server.key", b"replacement")
     assert victim.read_text() == "preserve"
+
+
+def test_proxy_files_remain_readable_to_runtime_under_private_umask(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "fchown", lambda *args: None)
+    prior = os.umask(0o077)
+    try:
+        atomic_file(tmp_path / "server.key", b"synthetic-private-key")
+    finally:
+        os.umask(prior)
+    assert stat.S_IMODE((tmp_path / "server.key").stat().st_mode) == 0o640
