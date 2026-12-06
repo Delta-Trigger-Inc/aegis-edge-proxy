@@ -7,14 +7,17 @@ import base64
 import hashlib
 import ipaddress
 import json
+import os
 import socket
 import ssl
 import struct
+import threading
 import time
 import uuid
-from collections.abc import Mapping
+from collections import OrderedDict
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import serialization
@@ -25,6 +28,57 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 
 MAX_FRAME_BYTES = 4096
 PROTOCOL_VERSION = "aegis-egress-v1"
+_CREDENTIAL_CACHE_MAX_ENTRIES = 128
+
+_T = TypeVar("_T")
+_StatKey = tuple[int, int, int]
+_CREDENTIAL_CACHE_LOCK = threading.Lock()
+_CREDENTIAL_CACHE: OrderedDict[
+    tuple[str, str | None, str | None, str, str],
+    tuple[
+        tuple[_StatKey, ...],
+        tuple[ssl.SSLContext, Ed25519PrivateKey, Ed25519PublicKey],
+    ],
+] = OrderedDict()
+_PRIVATE_KEY_CACHE: OrderedDict[str, tuple[_StatKey, Ed25519PrivateKey]] = OrderedDict()
+_PUBLIC_KEY_CACHE: OrderedDict[str, tuple[_StatKey, Ed25519PublicKey]] = OrderedDict()
+_CLIENT_CONTEXT_CACHE: OrderedDict[
+    tuple[str, str | None, str | None],
+    tuple[tuple[_StatKey, ...], ssl.SSLContext],
+] = OrderedDict()
+
+
+def _file_stat(path: str | Path) -> _StatKey:
+    st = os.stat(path)
+    return (st.st_mtime_ns, st.st_ino, st.st_size)
+
+
+def _cache_get_or_load(
+    cache: OrderedDict[Any, tuple[Any, _T]],
+    cache_key: Any,
+    stat_key: Any,
+    loader: Callable[[], _T],
+) -> _T:
+    with _CREDENTIAL_CACHE_LOCK:
+        entry = cache.get(cache_key)
+        if entry is not None and entry[0] == stat_key:
+            cache.move_to_end(cache_key)
+            return entry[1]
+    value = loader()
+    with _CREDENTIAL_CACHE_LOCK:
+        cache[cache_key] = (stat_key, value)
+        cache.move_to_end(cache_key)
+        while len(cache) > _CREDENTIAL_CACHE_MAX_ENTRIES:
+            cache.popitem(last=False)
+    return value
+
+
+def _clear_credential_cache() -> None:
+    with _CREDENTIAL_CACHE_LOCK:
+        _CREDENTIAL_CACHE.clear()
+        _PRIVATE_KEY_CACHE.clear()
+        _PUBLIC_KEY_CACHE.clear()
+        _CLIENT_CONTEXT_CACHE.clear()
 
 
 def _canonical(value: Mapping[str, Any]) -> bytes:
@@ -44,18 +98,38 @@ def _decode(value: str) -> bytes:
     return base64.urlsafe_b64decode(value + "=" * (-len(value) % 4))
 
 
-def _private_key(path: str | Path) -> Ed25519PrivateKey:
+def _load_private_key(path: str | Path) -> Ed25519PrivateKey:
     key = serialization.load_pem_private_key(Path(path).read_bytes(), password=None)
     if not isinstance(key, Ed25519PrivateKey):
         raise ValueError("signing key must be Ed25519")
     return key
 
 
-def _public_key(path: str | Path) -> Ed25519PublicKey:
+def _private_key(path: str | Path) -> Ed25519PrivateKey:
+    resolved = os.fspath(path)
+    return _cache_get_or_load(
+        _PRIVATE_KEY_CACHE,
+        resolved,
+        _file_stat(resolved),
+        lambda: _load_private_key(resolved),
+    )
+
+
+def _load_public_key(path: str | Path) -> Ed25519PublicKey:
     key = serialization.load_pem_public_key(Path(path).read_bytes())
     if not isinstance(key, Ed25519PublicKey):
         raise ValueError("verification key must be Ed25519")
     return key
+
+
+def _public_key(path: str | Path) -> Ed25519PublicKey:
+    resolved = os.fspath(path)
+    return _cache_get_or_load(
+        _PUBLIC_KEY_CACHE,
+        resolved,
+        _file_stat(resolved),
+        lambda: _load_public_key(resolved),
+    )
 
 
 def _signed(values: dict[str, Any], key: Ed25519PrivateKey) -> dict[str, Any]:
@@ -117,12 +191,61 @@ def _receive_frame(connection: socket.socket, *, deadline=None) -> dict[str, Any
     return value
 
 
-def _client_context(args: argparse.Namespace) -> ssl.SSLContext:
-    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=args.ca_file)
-    if not args.no_client_cert:
-        context.load_cert_chain(args.client_cert, args.client_key)
+def _build_client_context(
+    ca_path: str,
+    cert_path: str | None,
+    key_path: str | None,
+) -> ssl.SSLContext:
+    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH, cafile=ca_path)
+    if cert_path is not None and key_path is not None:
+        context.load_cert_chain(cert_path, key_path)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
     return context
+
+
+def _client_context(args: argparse.Namespace) -> ssl.SSLContext:
+    ca_path = os.fspath(args.ca_file)
+    cert_path = None if args.no_client_cert else os.fspath(args.client_cert)
+    key_path = None if args.no_client_cert else os.fspath(args.client_key)
+    cache_key = (ca_path, cert_path, key_path)
+    stat_key = (
+        (_file_stat(ca_path),)
+        if cert_path is None or key_path is None
+        else (_file_stat(ca_path), _file_stat(cert_path), _file_stat(key_path))
+    )
+    return _cache_get_or_load(
+        _CLIENT_CONTEXT_CACHE,
+        cache_key,
+        stat_key,
+        lambda: _build_client_context(ca_path, cert_path, key_path),
+    )
+
+
+def _client_credentials(
+    args: argparse.Namespace,
+) -> tuple[ssl.SSLContext, Ed25519PrivateKey, Ed25519PublicKey]:
+    ca_path = os.fspath(args.ca_file)
+    cert_path = None if args.no_client_cert else os.fspath(args.client_cert)
+    key_path = None if args.no_client_cert else os.fspath(args.client_key)
+    signing_path = os.fspath(args.edge_signing_key)
+    verify_path = os.fspath(args.proxy_signing_public_key)
+    cache_key = (ca_path, cert_path, key_path, signing_path, verify_path)
+    stat_paths = (
+        (ca_path, signing_path, verify_path)
+        if cert_path is None or key_path is None
+        else (ca_path, cert_path, key_path, signing_path, verify_path)
+    )
+    stat_key = tuple(_file_stat(path) for path in stat_paths)
+    return _cache_get_or_load(
+        _CREDENTIAL_CACHE,
+        cache_key,
+        stat_key,
+        lambda: (
+            _build_client_context(ca_path, cert_path, key_path),
+            _load_private_key(signing_path),
+            _load_public_key(verify_path),
+        ),
+    )
 
 
 def _native_request(
@@ -132,6 +255,7 @@ def _native_request(
     destination_port: int,
     channel_binding: bytes,
     request_id: str | None = None,
+    signing_key: Ed25519PrivateKey | None = None,
 ) -> dict[str, Any]:
     issued_at = int(time.time())
     values = {
@@ -147,7 +271,8 @@ def _native_request(
         "expires_at": issued_at + 20,
         "channel_binding": _encode(hashlib.sha256(channel_binding).digest()),
     }
-    return _signed(values, _private_key(args.edge_signing_key))
+    key = signing_key if signing_key is not None else _private_key(args.edge_signing_key)
+    return _signed(values, key)
 
 
 def _native_open(
@@ -163,7 +288,8 @@ def _native_open(
     try:
         if track is not None:
             track(raw)
-        connection = _client_context(args).wrap_socket(raw, server_hostname=args.proxy_server_name)
+        context, signing_key, verify_key = _client_credentials(args)
+        connection = context.wrap_socket(raw, server_hostname=args.proxy_server_name)
         if track is not None:
             track(connection)
         channel_binding = connection.get_channel_binding("tls-unique")
@@ -180,10 +306,11 @@ def _native_open(
                 else channel_binding
             ),
             request_id=request_id,
+            signing_key=signing_key,
         )
         _send_frame(connection, request)
         response = _receive_frame(connection, deadline=time.monotonic() + args.header_timeout)
-        values = _verify_signed(response, _public_key(args.proxy_signing_public_key))
+        values = _verify_signed(response, verify_key)
         if values.get("request_id") != request["request_id"]:
             raise ValueError("response_request_mismatch")
         if (

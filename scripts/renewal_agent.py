@@ -12,10 +12,14 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
+
+GENERATION_PATTERN = re.compile(r"generation-[a-f0-9]{24}")
+RETAINED_GENERATIONS = 3
 
 
 def run(args):
@@ -24,6 +28,14 @@ def run(args):
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _fsync_dir(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def atomic_file(path, data):
@@ -36,11 +48,75 @@ def atomic_file(path, data):
         stream.flush()
         os.fsync(stream.fileno())
     os.replace(temporary, path)
-    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    _fsync_dir(path.parent)
+
+
+def _secure_remove_file(path: Path) -> None:
+    st = os.lstat(path)
+    if stat.S_ISREG(st.st_mode) and st.st_nlink == 1 and st.st_size > 0:
+        if not (st.st_mode & stat.S_IWUSR):
+            os.chmod(path, st.st_mode | stat.S_IWUSR)
+        fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+        try:
+            remaining = st.st_size
+            chunk = b"\x00" * min(remaining, 65536)
+            while remaining > 0:
+                written = os.write(fd, chunk[:remaining])
+                if written <= 0:
+                    break
+                remaining -= written
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    os.unlink(path)
+
+
+def _secure_rmtree(path: Path) -> None:
+    st = os.lstat(path)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ValueError("prune_target_not_directory")
+    if (st.st_mode & 0o700) != 0o700:
+        os.chmod(path, st.st_mode | 0o700)
+    with os.scandir(path) as entries:
+        for entry in entries:
+            entry_path = Path(entry.path)
+            if entry.is_symlink():
+                os.unlink(entry_path)
+            elif entry.is_dir(follow_symlinks=False):
+                _secure_rmtree(entry_path)
+            else:
+                _secure_remove_file(entry_path)
+    os.rmdir(path)
+
+
+def _prune_generations(
+    root: Path,
+    *,
+    current_generation: str,
+    retain: int = RETAINED_GENERATIONS,
+) -> list[str]:
+    if retain < 1:
+        raise ValueError("retain_must_be_positive")
+    candidates: list[tuple[int, str, Path]] = []
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if not GENERATION_PATTERN.fullmatch(entry.name):
+                continue
+            if entry.name == current_generation:
+                continue
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                continue
+            st = entry.stat(follow_symlinks=False)
+            candidates.append((st.st_mtime_ns, entry.name, Path(entry.path)))
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    to_prune = candidates[retain - 1 :]
+    pruned: list[str] = []
+    for _, name, path in to_prune:
+        _secure_rmtree(path)
+        pruned.append(name)
+    if pruned:
+        _fsync_dir(root)
+    return pruned
 
 
 class Agent:
@@ -50,6 +126,7 @@ class Agent:
         self.base = Path("/opt/aegis-proxy") / endpoint
         self.live = self.base / "proxy"
         self.container = "aegis-" + endpoint
+        self.retained_generations = RETAINED_GENERATIONS
 
     def inspect(self):
         value = json.loads(run(["docker", "inspect", self.container]))[0]
@@ -93,7 +170,7 @@ class Agent:
         if set(request) != {"action", "generation", "before_digest", "files", "client_certificate"}:
             raise ValueError("request_fields_invalid")
         generation = request["generation"]
-        if not re.fullmatch(r"generation-[a-f0-9]{24}", generation):
+        if not GENERATION_PATTERN.fullmatch(generation):
             raise ValueError("generation_invalid")
         if not re.fullmatch(r"[a-f0-9]{64}", request["before_digest"]):
             raise ValueError("baseline_invalid")
@@ -235,6 +312,7 @@ class Agent:
         after = self.inspect()
         if after["Id"] != before["Id"] or after["Image"] != before["Image"]:
             raise ValueError("container_identity_changed")
+        _prune_generations(root, current_generation=generation, retain=self.retained_generations)
         return self.status()
 
 

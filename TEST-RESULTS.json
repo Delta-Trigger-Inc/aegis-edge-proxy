@@ -69,7 +69,7 @@
     "actual_message_dkim_verified_against_existing_dns": true,
     "signed_cloud_outcome_reconciled": true,
     "production_inbox_delivery_certified": false,
-    "details": "LIVE-COMMISSIONING.md"
+    "details": "docs/archive/LIVE-COMMISSIONING.md"
   },
   "multi_sender_campaign": {
     "status": "isolated_tests_passed",

@@ -29,11 +29,14 @@ class Rejected(Exception):
 
 
 class Server:
+    HEALTH_WRITE_INTERVAL_SECONDS = 1.0
+
     def __init__(self, path, *, allow_test=False):
         self.path = path
         self.allow_test = allow_test
         self.config = load(path, allow_test=allow_test)
         self.lock = threading.RLock()
+        self._health_write_lock = threading.Lock()
         self.state = "active"
         self.stopping = False
         self.reload_requested = False
@@ -41,6 +44,7 @@ class Server:
         self._halted_by_reload = False
         self.sessions = {}
         self.replays = {}
+        self._replay_order = deque()
         self.workers = set()
         self.rejected = 0
         self.completed = 0
@@ -49,6 +53,10 @@ class Server:
         self.generation = 1
         self.open_tokens = float(self.config.maximum_new_connections_per_second)
         self.open_clock = time.monotonic()
+        self._last_health_write = None
+        self._last_health_signature = None
+        self._last_health_at_capacity = False
+        self._last_capacity_health_write = None
         self.config.signing_key = self.signing_key(self.config)
         family = socket.AF_INET if self.config.source_address.version == 4 else socket.AF_INET6
         # Kernel ownership check; no IP_FREEBIND or capability that could bypass it.
@@ -61,7 +69,7 @@ class Server:
         self.listener.bind((self.config.listen_host, self.config.listen_port))
         self.listener.listen(self.config.maximum_connections)
         self.listener.settimeout(0.5)
-        self.write_health()
+        self.write_health(force=True)
 
     @staticmethod
     def signing_key(cfg):
@@ -72,16 +80,45 @@ class Server:
             raise ValueError("invalid_server_signing_key")
         return k
 
-    def write_health(self):
+    def write_health(self, *, force: bool = False) -> bool:
+        now_mono = time.monotonic()
         with self.lock:
+            active = len(self.sessions)
+            at_capacity = active >= self.config.maximum_connections
+            signature = (
+                self.state,
+                self.last_reload_ok,
+                self.config.digest,
+                self.config.configuration_version,
+            )
+            last_write = getattr(self, "_last_health_write", None)
+            last_signature = getattr(self, "_last_health_signature", None)
+            was_at_capacity = getattr(self, "_last_health_at_capacity", False)
+            last_capacity_write = getattr(self, "_last_capacity_health_write", None)
+            entering_capacity = (
+                at_capacity
+                and not was_at_capacity
+                and (
+                    last_capacity_write is None
+                    or now_mono - last_capacity_write >= self.HEALTH_WRITE_INTERVAL_SECONDS
+                )
+            )
+            if (
+                not force
+                and last_write is not None
+                and signature == last_signature
+                and not entering_capacity
+                and now_mono - last_write < self.HEALTH_WRITE_INTERVAL_SECONDS
+            ):
+                return False
             v = {
                 "schema": "aegis.proxy.health.v1",
                 "version": VERSION,
                 "state": self.state,
                 "pid": os.getpid(),
                 "observed_at": time.time(),
-                "uptime_seconds": int(time.monotonic() - self.started),
-                "active_connections": len(self.sessions),
+                "uptime_seconds": int(now_mono - self.started),
+                "active_connections": active,
                 "maximum_connections": self.config.maximum_connections,
                 "configuration_digest": self.config.digest,
                 "configuration_version": self.config.configuration_version,
@@ -90,12 +127,23 @@ class Server:
                 "rejected_connections": self.rejected,
                 "certificate_expires_at": self.config.certificate_expires_at,
             }
-        p = Path(self.config.health_file)
-        temp = p.with_name("health.tmp")
-        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "w") as f:
-            json.dump(v, f)
-        os.replace(temp, p)
+            self._last_health_write = now_mono
+            self._last_health_signature = signature
+            self._last_health_at_capacity = at_capacity
+            if entering_capacity:
+                self._last_capacity_health_write = now_mono
+            p = Path(self.config.health_file)
+        write_lock = getattr(self, "_health_write_lock", None)
+        if write_lock is None:
+            write_lock = threading.Lock()
+            self._health_write_lock = write_lock
+        with write_lock:
+            temp = p.with_name("health.tmp")
+            fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w") as f:
+                json.dump(v, f)
+            os.replace(temp, p)
+        return True
 
     def close_sessions(self, predicate=lambda s: True):
         with self.lock:
@@ -115,10 +163,13 @@ class Server:
 
     def change_state(self, state, *, from_reload=False):
         with self.lock:
+            changed = self.state != state
             self.state = state
             self._halted_by_reload = state == "halted" and from_reload
         if state == "halted":
             self.close_sessions()
+        if changed and hasattr(self, "config"):
+            self.write_health(force=True)
 
     def reload(self):
         try:
@@ -150,6 +201,7 @@ class Server:
             # Terminate all sessions on policy/trust reload. This avoids retaining
             # a tunnel under a revoked certificate or superseded destination rule.
             self.close_sessions()
+            self.write_health(force=True)
             print(
                 json.dumps({"event": "configuration_reloaded", "digest": cfg.digest}),
                 flush=True,
@@ -159,6 +211,7 @@ class Server:
                 self.last_reload_ok = False
             # Invalid replacement configuration disables all new/existing traffic.
             self.change_state("halted", from_reload=True)
+            self.write_health()
             message = str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
             print(
                 json.dumps(
@@ -247,7 +300,6 @@ class Server:
                     session = {
                         "sockets": [raw],
                         "closed": False,
-                        "fingerprint": None,
                         "generation": self.generation,
                     }
                     self.sessions[token] = session
@@ -279,7 +331,7 @@ class Server:
             join_deadline = time.monotonic() + 1
             for w in tuple(self.workers):
                 w.join(timeout=max(0, join_deadline - time.monotonic()))
-            self.write_health()
+            self.write_health(force=True)
 
     def frame(self, tls, deadline):
         def read(n):
@@ -375,12 +427,28 @@ class Server:
                 or session["generation"] != self.generation
             ):
                 raise Rejected("proxy_not_active")
-            self.replays = {k: e for k, e in self.replays.items() if e >= now}
-            if request_id in self.replays:
-                raise Rejected("request_replayed")
-            if len(self.replays) >= cfg.maximum_connections * 64:
-                raise Rejected("request_capacity_reached")
+            order = getattr(self, "_replay_order", None)
+            if order is None:
+                order = deque()
+                self._replay_order = order
+            while order and order[0][0] < now:
+                expired_at, expired_id = order.popleft()
+                if self.replays.get(expired_id) == expired_at:
+                    del self.replays[expired_id]
+            existing = self.replays.get(request_id)
+            if existing is not None:
+                if existing >= now:
+                    raise Rejected("request_replayed")
+                del self.replays[request_id]
+            capacity = cfg.maximum_connections * 64
+            if len(self.replays) >= capacity or len(order) > capacity * 2:
+                self.replays = {k: e for k, e in self.replays.items() if e >= now}
+                order = deque((e, k) for k, e in self.replays.items())
+                self._replay_order = order
+                if len(self.replays) >= capacity:
+                    raise Rejected("request_capacity_reached")
             self.replays[request_id] = expires
+            order.append((expires, request_id))
         return str(destination), request_id
 
     def response(self, tls, cfg, request_id, status, reason):
@@ -417,7 +485,6 @@ class Server:
             key = cfg.client_keys.get(fingerprint)
             if key is None:
                 raise Rejected("client_certificate_revoked")
-            session["fingerprint"] = fingerprint
             request = self.frame(tls, deadline)
             if isinstance(request.get("request_id"), str) and re.fullmatch(
                 "[A-Za-z0-9_-]{8,64}", request["request_id"]

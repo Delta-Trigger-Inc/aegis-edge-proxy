@@ -373,7 +373,6 @@ def test_handle_removes_session_before_closing_socket(pair, monkeypatch):
         session = {
             "sockets": [tracked],
             "closed": False,
-            "fingerprint": None,
             "generation": srv.generation,
         }
         srv.sessions[token] = session
@@ -413,7 +412,6 @@ def test_post_tls_rejections_increment_rejected_not_completed(pair, case):
         session = {
             "sockets": [s_sock],
             "closed": False,
-            "fingerprint": None,
             "generation": srv.generation,
         }
         srv.sessions[token] = session
@@ -535,3 +533,128 @@ def test_health_cli_honors_config_health_file_and_ntp_backstep(tmp_path):
         text=True,
     )
     assert res.returncode == 0, res.stderr
+
+
+def test_write_health_throttles_steady_state_and_flushes_transitions(pair, monkeypatch):
+    import server as server_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(server_mod.time, "monotonic", lambda: clock[0])
+
+    replaces = 0
+    orig_replace = server_mod.os.replace
+
+    def counting_replace(src, dst):
+        nonlocal replaces
+        replaces += 1
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(server_mod.os, "replace", counting_replace)
+
+    _, p, cfg, srv = _make_server(pair)
+    try:
+        # Startup wrote health immediately.
+        assert replaces == 1
+
+        # Steady-state calls within 1 second are throttled.
+        clock[0] = 100.2
+        assert srv.write_health() is False
+        clock[0] = 100.99
+        assert srv.write_health() is False
+        assert replaces == 1
+
+        # Once 1 second elapses, steady-state heartbeat writes once.
+        clock[0] = 101.0
+        assert srv.write_health() is True
+        assert replaces == 2
+
+        # Reaching connection capacity flushes immediately once, then stays throttled.
+        clock[0] = 101.05
+        for idx in range(srv.config.maximum_connections):
+            srv.sessions[idx] = {"sockets": [], "closed": False, "generation": srv.generation}
+        assert srv.write_health() is True
+        assert replaces == 3
+        assert json.loads(Path(srv.config.health_file).read_text())["active_connections"] == (
+            srv.config.maximum_connections
+        )
+        # Rapid capacity churn within <1s does not bypass throttling.
+        clock[0] = 101.10
+        srv.sessions.clear()
+        assert srv.write_health() is False
+        for idx in range(srv.config.maximum_connections):
+            srv.sessions[idx] = {"sockets": [], "closed": False, "generation": srv.generation}
+        assert srv.write_health() is False
+        assert replaces == 3
+        srv.sessions.clear()
+
+        # State transitions write immediately even within the throttle window.
+        clock[0] = 101.15
+        srv.change_state("draining")
+        assert replaces == 4
+        assert json.loads(Path(srv.config.health_file).read_text())["state"] == "draining"
+
+        # Reload writes immediately even within the throttle window.
+        clock[0] = 101.20
+        p.write_text(json.dumps(cfg))
+        srv.reload()
+        assert replaces == 5
+
+        # Explicit forced write (shutdown) always writes immediately.
+        clock[0] = 101.21
+        assert srv.write_health(force=True) is True
+        assert replaces == 6
+    finally:
+        srv.listener.close()
+
+
+def test_replay_cache_deque_pruning_and_out_of_order_expiry(pair, monkeypatch):
+    import server as server_mod
+
+    now = [1_700_000_000]
+    monkeypatch.setattr(server_mod.time, "time", lambda: float(now[0]))
+
+    s, c, r, key, private, session = policy(pair)
+    c.maximum_connections = 1  # capacity = 64
+    peer = ipaddress.ip_address("127.0.0.1")
+
+    def make_req(request_id: str, ttl: int):
+        return resign(
+            r,
+            private,
+            request_id=request_id,
+            issued_at=now[0],
+            expires_at=now[0] + ttl,
+        )
+
+    # Long-TTL head entry followed by shorter-TTL entries.
+    s.admit(make_req("long-head-0001", 30), b"bound-channel", key, peer, c, session)
+    s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
+
+    # Duplicate before expiry is rejected.
+    now[0] += 1
+    with pytest.raises(Rejected, match="replayed"):
+        s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
+
+    # After short entry expires (still behind long head in deque), reuse is admitted.
+    now[0] += 2
+    s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
+
+    # Fill to capacity with short-lived entries behind long-head-0001, then let them expire.
+    for idx in range(62):
+        s.admit(make_req(f"burst-req-{idx:04d}", 2), b"bound-channel", key, peer, c, session)
+    assert len(s.replays) == 64
+
+    # While all 64 are live, the 65th hits capacity.
+    with pytest.raises(Rejected, match="capacity_reached"):
+        s.admit(make_req("overflow-0001", 5), b"bound-channel", key, peer, c, session)
+
+    # Once short entries expire (even while long-head-0001 is still live), compaction frees slots.
+    now[0] += 3
+    s.admit(make_req("after-compact-01", 5), b"bound-channel", key, peer, c, session)
+    assert set(s.replays) == {"long-head-0001", "after-compact-01"}
+
+    # Advancing past all expiries drains the deque head in O(1) amortized.
+    now[0] += 35
+    s.admit(make_req("fresh-req-0001", 10), b"bound-channel", key, peer, c, session)
+    assert set(s.replays) == {"fresh-req-0001"}
+    assert len(s._replay_order) == 1
