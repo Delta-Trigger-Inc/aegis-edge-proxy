@@ -202,22 +202,40 @@ class Agent:
         health = self.health()
         if health["active_connections"] != 0 or health["state"] != "active":
             raise ValueError("proxy_not_quiescent")
-        for name, data in files.items():
-            atomic_file(self.live / name, data)
-        run(["docker", "kill", "--signal", "HUP", self.container])
-        for _ in range(20):
-            health = self.health()
-            if (
-                health["configuration_digest"] == desired
-                and health["reload_ok"]
-                and health["state"] == "active"
-            ):
-                after = self.inspect()
-                if after["Id"] != before["Id"] or after["Image"] != before["Image"]:
-                    raise ValueError("container_identity_changed")
-                return self.status()
-            time.sleep(0.5)
-        raise ValueError("reload_not_verified")
+
+        def rollback():
+            backup = stage / "before"
+            for name in ("server.pem", "server.key", "config.json"):
+                atomic_file(self.live / name, (backup / name).read_bytes())
+            try:
+                run(["docker", "kill", "--signal", "HUP", self.container])
+            except Exception:
+                pass
+
+        try:
+            for name, data in files.items():
+                atomic_file(self.live / name, data)
+            run(["docker", "kill", "--signal", "HUP", self.container])
+            for _ in range(20):
+                health = self.health()
+                if (
+                    health["configuration_digest"] == desired
+                    and health["reload_ok"]
+                    and health["state"] == "active"
+                ):
+                    break
+                if not health["reload_ok"] or health["state"] == "halted":
+                    raise ValueError("reload_rejected")
+                time.sleep(0.5)
+            else:
+                raise ValueError("reload_not_verified")
+        except Exception:
+            rollback()
+            raise
+        after = self.inspect()
+        if after["Id"] != before["Id"] or after["Image"] != before["Image"]:
+            raise ValueError("container_identity_changed")
+        return self.status()
 
 
 def main():

@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 LIMIT = 262144
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
+VERSION = (Path(__file__).resolve().parent / "VERSION").read_text().strip()
 
 
 def unique(pairs):

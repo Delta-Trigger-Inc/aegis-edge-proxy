@@ -1,10 +1,12 @@
 import base64
+import hashlib
 import json
 import os
 import stat
 
 import pytest
 
+import scripts.renewal_agent as renewal_agent
 from scripts.renewal_agent import Agent, atomic_file
 
 
@@ -59,3 +61,149 @@ def test_proxy_files_remain_readable_to_runtime_under_private_umask(tmp_path, mo
     finally:
         os.umask(prior)
     assert stat.S_IMODE((tmp_path / "server.key").stat().st_mode) == 0o640
+
+
+def _setup_deploy_fixture(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "fchown", lambda *args: None)
+    monkeypatch.setattr(os, "chown", lambda *args: None)
+    monkeypatch.setattr(renewal_agent.time, "sleep", lambda *_: None)
+
+    agent = Agent("customer-proxy")
+    agent.base = tmp_path
+    agent.live = tmp_path / "proxy"
+    agent.live.mkdir()
+
+    old_pin = "a" * 64
+    new_pin = "b" * 64
+    original_cfg = {
+        "maximum_connections": 2,
+        "authorized_clients": [
+            {"certificate_sha256": old_pin, "signing_public_key": "/fixed/key.pem"}
+        ],
+    }
+    candidate_cfg = {
+        "maximum_connections": 2,
+        "authorized_clients": [
+            {"certificate_sha256": new_pin, "signing_public_key": "/fixed/key.pem"},
+            {"certificate_sha256": old_pin, "signing_public_key": "/fixed/key.pem"},
+        ],
+    }
+    original_cfg_bytes = json.dumps(original_cfg).encode()
+    candidate_cfg_bytes = json.dumps(candidate_cfg).encode()
+
+    (agent.live / "config.json").write_bytes(original_cfg_bytes)
+    (agent.live / "server.pem").write_bytes(b"OLD-SERVER-CERT")
+    (agent.live / "server.key").write_bytes(b"OLD-SERVER-KEY")
+    (agent.live / "ca.pem").write_bytes(b"CA-CERT")
+    (agent.live / "proxy-signing.key").write_bytes(b"PROXY-SIGNING-KEY")
+    (agent.live / "edge-signing-public.pem").write_bytes(b"EDGE-SIGNING-PUB")
+
+    client_der = b"DER-BYTES-FOR-NEW-CLIENT"
+    new_pin = hashlib.sha256(client_der).hexdigest()
+    candidate_cfg["authorized_clients"][0]["certificate_sha256"] = new_pin
+    candidate_cfg_bytes = json.dumps(candidate_cfg).encode()
+
+    request = {
+        "action": "deploy",
+        "generation": "generation-" + "1" * 24,
+        "before_digest": hashlib.sha256(original_cfg_bytes).hexdigest(),
+        "client_certificate": base64.b64encode(b"NEW-CLIENT-PEM").decode(),
+        "files": {
+            "server.pem": base64.b64encode(b"NEW-SERVER-CERT").decode(),
+            "server.key": base64.b64encode(b"NEW-SERVER-KEY").decode(),
+            "config.json": base64.b64encode(candidate_cfg_bytes).decode(),
+        },
+    }
+    return agent, request, original_cfg_bytes, client_der
+
+
+def test_deploy_fails_fast_and_rolls_back_when_reload_ok_false(tmp_path, monkeypatch):
+    agent, request, original_cfg_bytes, client_der = _setup_deploy_fixture(tmp_path, monkeypatch)
+    signals = []
+    health_calls = 0
+
+    def fake_run(args):
+        if args[:2] == ["openssl", "x509"]:
+            return client_der
+        if args[:3] == ["docker", "kill", "--signal"]:
+            signals.append(args)
+            return b""
+        return b""
+
+    def fake_health():
+        nonlocal health_calls
+        health_calls += 1
+        if health_calls == 1:
+            return {
+                "active_connections": 0,
+                "state": "active",
+                "reload_ok": True,
+                "configuration_digest": request["before_digest"],
+                "certificate_expires_at": "2099-01-01T00:00:00+00:00",
+            }
+        return {
+            "active_connections": 0,
+            "state": "halted",
+            "reload_ok": False,
+            "configuration_digest": request["before_digest"],
+            "certificate_expires_at": "2099-01-01T00:00:00+00:00",
+        }
+
+    monkeypatch.setattr(renewal_agent, "run", fake_run)
+    monkeypatch.setattr(agent, "inspect", lambda: {"Id": "cid-1", "Image": "sha256:img"})
+    monkeypatch.setattr(agent, "health", fake_health)
+
+    with pytest.raises(ValueError, match="reload_rejected"):
+        agent.deploy(request)
+
+    # Failed fast on the very first post-HUP poll (1 pre-check + 1 post-HUP poll = 2 total).
+    assert health_calls == 2
+    # Sent HUP for deploy and a second HUP to recover after rollback.
+    assert signals == [
+        ["docker", "kill", "--signal", "HUP", "aegis-customer-proxy"],
+        ["docker", "kill", "--signal", "HUP", "aegis-customer-proxy"],
+    ]
+    assert (agent.live / "config.json").read_bytes() == original_cfg_bytes
+    assert (agent.live / "server.pem").read_bytes() == b"OLD-SERVER-CERT"
+    assert (agent.live / "server.key").read_bytes() == b"OLD-SERVER-KEY"
+
+
+def test_deploy_rolls_back_and_signals_hup_on_reload_timeout(tmp_path, monkeypatch):
+    agent, request, original_cfg_bytes, client_der = _setup_deploy_fixture(tmp_path, monkeypatch)
+    signals = []
+    health_calls = 0
+
+    def fake_run(args):
+        if args[:2] == ["openssl", "x509"]:
+            return client_der
+        if args[:3] == ["docker", "kill", "--signal"]:
+            signals.append(args)
+            return b""
+        return b""
+
+    def fake_health():
+        nonlocal health_calls
+        health_calls += 1
+        return {
+            "active_connections": 0,
+            "state": "active",
+            "reload_ok": True,
+            "configuration_digest": request["before_digest"],
+            "certificate_expires_at": "2099-01-01T00:00:00+00:00",
+        }
+
+    monkeypatch.setattr(renewal_agent, "run", fake_run)
+    monkeypatch.setattr(agent, "inspect", lambda: {"Id": "cid-1", "Image": "sha256:img"})
+    monkeypatch.setattr(agent, "health", fake_health)
+
+    with pytest.raises(ValueError, match="reload_not_verified"):
+        agent.deploy(request)
+
+    assert health_calls == 21
+    assert signals == [
+        ["docker", "kill", "--signal", "HUP", "aegis-customer-proxy"],
+        ["docker", "kill", "--signal", "HUP", "aegis-customer-proxy"],
+    ]
+    assert (agent.live / "config.json").read_bytes() == original_cfg_bytes
+    assert (agent.live / "server.pem").read_bytes() == b"OLD-SERVER-CERT"
+    assert (agent.live / "server.key").read_bytes() == b"OLD-SERVER-KEY"

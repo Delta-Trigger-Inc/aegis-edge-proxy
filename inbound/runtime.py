@@ -14,6 +14,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+TLS_CERT_PATH = Path("/var/lib/postfix/inbound-cert.pem")
+TLS_KEY_PATH = Path("/var/lib/postfix/inbound-key.pem")
+TLS_RENEW_MARGIN_SECONDS = 30 * 24 * 3600
+TLS_CHECK_INTERVAL_SECONDS = 12 * 3600
+
 
 def hostname(value):
     if (
@@ -112,16 +117,129 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         raise ValueError("Routing redirects are not allowed")
 
 
-def check_health():
-    value = json.loads(Path("/run/aegis-inbound/config.json").read_text())
+def check_health(
+    config_path=Path("/run/aegis-inbound/config.json"),
+    *,
+    smtp_port=25,
+    srs_ports=(10001, 10002),
+):
+    value = json.loads(Path(config_path).read_text())
     address = value.get("listen_address", "all")
     with socket.create_connection(
-        ("127.0.0.1" if address == "all" else address, 25), timeout=2
+        ("127.0.0.1" if address == "all" else address, smtp_port), timeout=2
     ) as stream:
         if not stream.recv(1024).startswith(b"220 "):
             raise RuntimeError("inbound listener unavailable")
-    with socket.create_connection(("127.0.0.1", 10001), timeout=2):
-        pass
+        try:
+            stream.sendall(b"QUIT\r\n")
+            stream.recv(1024)
+        except OSError:
+            pass
+    for port in srs_ports:
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+
+
+def tls_certificate_needs_renewal(
+    cert_path=TLS_CERT_PATH,
+    key_path=TLS_KEY_PATH,
+    *,
+    margin_seconds=TLS_RENEW_MARGIN_SECONDS,
+    run_cmd=subprocess.run,
+):
+    cert_path = Path(cert_path)
+    key_path = Path(key_path)
+    if not key_path.exists() or not cert_path.exists():
+        return True
+    result = run_cmd(
+        [
+            "openssl",
+            "x509",
+            "-checkend",
+            str(int(margin_seconds)),
+            "-noout",
+            "-in",
+            str(cert_path),
+        ],
+        check=False,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return result.returncode != 0
+
+
+def ensure_tls_certificate(
+    host,
+    *,
+    cert_path=TLS_CERT_PATH,
+    key_path=TLS_KEY_PATH,
+    margin_seconds=TLS_RENEW_MARGIN_SECONDS,
+    run_cmd=subprocess.run,
+):
+    cert_path = Path(cert_path)
+    key_path = Path(key_path)
+    if not tls_certificate_needs_renewal(
+        cert_path, key_path, margin_seconds=margin_seconds, run_cmd=run_cmd
+    ):
+        return False
+    key_tmp = key_path.with_name(key_path.name + ".tmp")
+    cert_tmp = cert_path.with_name(cert_path.name + ".tmp")
+    key_tmp.unlink(missing_ok=True)
+    cert_tmp.unlink(missing_ok=True)
+    try:
+        run_cmd(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-days",
+                "365",
+                "-subj",
+                "/CN=" + host,
+                "-keyout",
+                str(key_tmp),
+                "-out",
+                str(cert_tmp),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            umask=0o077,
+        )
+        key_tmp.chmod(0o600)
+        cert_tmp.chmod(0o644)
+        os.replace(key_tmp, key_path)
+        os.replace(cert_tmp, cert_path)
+        return True
+    except BaseException:
+        key_tmp.unlink(missing_ok=True)
+        cert_tmp.unlink(missing_ok=True)
+        raise
+
+
+def has_control_refresh(value):
+    url = value.get("control_url")
+    token = value.get("control_token")
+    return bool(url and isinstance(token, str) and token.strip())
+
+
+def shutdown_services(srs, postfix, *, run_cmd=subprocess.run):
+    run_cmd(["postfix", "stop"], check=False)
+    srs.terminate()
+    try:
+        srs.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        srs.kill()
+        srs.wait(timeout=5)
+    finally:
+        try:
+            postfix.wait(timeout=20)
+        except subprocess.TimeoutExpired:
+            postfix.kill()
+            postfix.wait(timeout=5)
 
 
 def disable_postfix_chroot(run_cmd=subprocess.run):
@@ -150,30 +268,7 @@ def run():
     disable_postfix_chroot()
     (root / "aegis_aliases").write_text(aliases)
     subprocess.run(["postmap", str(root / "aegis_aliases")], check=True)
-    key = Path("/var/lib/postfix/inbound-key.pem")
-    if not key.exists():
-        subprocess.run(
-            [
-                "openssl",
-                "req",
-                "-x509",
-                "-newkey",
-                "rsa:2048",
-                "-nodes",
-                "-days",
-                "365",
-                "-subj",
-                "/CN=" + value["hostname"],
-                "-keyout",
-                str(key),
-                "-out",
-                "/var/lib/postfix/inbound-cert.pem",
-            ],
-            check=True,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        key.chmod(0o600)
+    ensure_tls_certificate(value["hostname"])
     secret = Path("/var/lib/postsrsd/secret")
     if not secret.exists():
         fd = os.open(secret, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -207,11 +302,28 @@ def run():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     next_update, applied_revision = 0, 0
+    next_cert_check = time.monotonic() + TLS_CHECK_INTERVAL_SECONDS
+    control_enabled = has_control_refresh(value)
+    if value.get("control_url") and not control_enabled:
+        print(
+            "Control URL configured without control_token; routing refresh disabled.",
+            flush=True,
+        )
     try:
         while not stopping:
             if srs.poll() is not None or postfix.poll() is not None:
                 raise RuntimeError("inbound service exited")
-            if value.get("control_url") and time.monotonic() >= next_update:
+            if time.monotonic() >= next_cert_check:
+                next_cert_check = time.monotonic() + TLS_CHECK_INTERVAL_SECONDS
+                try:
+                    if ensure_tls_certificate(value["hostname"]):
+                        subprocess.run(["postfix", "reload"], check=True)
+                except Exception:
+                    print(
+                        "TLS certificate renewal check failed; retained existing certificate.",
+                        flush=True,
+                    )
+            if control_enabled and time.monotonic() >= next_update:
                 next_update = time.monotonic() + 60
                 try:
                     url = urllib.parse.urlsplit(value["control_url"])
@@ -249,10 +361,7 @@ def run():
                     )
             time.sleep(0.5)
     finally:
-        subprocess.run(["postfix", "stop"], check=False)
-        srs.terminate()
-        srs.wait(timeout=10)
-        postfix.wait(timeout=20)
+        shutdown_services(srs, postfix)
 
 
 if __name__ == "__main__":

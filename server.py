@@ -13,6 +13,7 @@ import ssl
 import struct
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
@@ -20,7 +21,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from bounded_stream import relay
 from proxy_runtime import PROTOCOL_VERSION, _canonical, _encode, _signed, _verify_signed
-from server_config import load, read_file
+from server_config import VERSION, load, read_file
 
 
 class Rejected(Exception):
@@ -36,6 +37,8 @@ class Server:
         self.state = "active"
         self.stopping = False
         self.reload_requested = False
+        self._pending_signals = deque(maxlen=64)
+        self._halted_by_reload = False
         self.sessions = {}
         self.replays = {}
         self.workers = set()
@@ -73,7 +76,7 @@ class Server:
         with self.lock:
             v = {
                 "schema": "aegis.proxy.health.v1",
-                "version": "1.0.0",
+                "version": VERSION,
                 "state": self.state,
                 "pid": os.getpid(),
                 "observed_at": time.time(),
@@ -103,14 +106,17 @@ class Server:
                         # shutdown on the underlying descriptor wakes reads; only
                         # the owning worker manipulates the SSL object itself.
                         try:
-                            with socket.socket(fileno=os.dup(sock.fileno())) as raw:
-                                raw.shutdown(socket.SHUT_RDWR)
+                            fd = sock.fileno()
+                            if fd >= 0:
+                                with socket.socket(fileno=os.dup(fd)) as raw:
+                                    raw.shutdown(socket.SHUT_RDWR)
                         except OSError:
                             pass
 
-    def change_state(self, state):
+    def change_state(self, state, *, from_reload=False):
         with self.lock:
             self.state = state
+            self._halted_by_reload = state == "halted" and from_reload
         if state == "halted":
             self.close_sessions()
 
@@ -135,6 +141,11 @@ class Server:
             with self.lock:
                 self.config = cfg
                 self.generation += 1
+                if self.state == "halted" and getattr(
+                    self, "_halted_by_reload", not self.last_reload_ok
+                ):
+                    self.state = "active"
+                self._halted_by_reload = False
                 self.last_reload_ok = True
             # Terminate all sessions on policy/trust reload. This avoids retaining
             # a tunnel under a revoked certificate or superseded destination rule.
@@ -143,28 +154,71 @@ class Server:
                 json.dumps({"event": "configuration_reloaded", "digest": cfg.digest}),
                 flush=True,
             )
-        except Exception:
-            self.last_reload_ok = False
+        except Exception as exc:
+            with self.lock:
+                self.last_reload_ok = False
             # Invalid replacement configuration disables all new/existing traffic.
-            self.change_state("halted")
-            print('{"event":"configuration_reload_rejected"}', flush=True)
+            self.change_state("halted", from_reload=True)
+            message = str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
+            print(
+                json.dumps(
+                    {
+                        "event": "configuration_reload_rejected",
+                        "error_type": type(exc).__name__,
+                        "reason": message,
+                    }
+                ),
+                flush=True,
+            )
+
+    def _process_signals(self):
+        pending = getattr(self, "_pending_signals", None)
+        while pending:
+            action = pending.popleft()
+            if action == "stop":
+                self.stopping = True
+                if self.state == "active":
+                    self.change_state("draining")
+            elif action == "draining":
+                self.change_state("draining")
+            elif action == "halted":
+                self.change_state("halted")
+            elif action == "reload":
+                self.reload_requested = False
+                self.reload()
+        if self.reload_requested:
+            self.reload_requested = False
+            self.reload()
+
+    def _install_signal_handlers(self):
+        def on_stop(*_):
+            self.stopping = True
+            self._pending_signals.append("stop")
+
+        def on_drain(*_):
+            self._pending_signals.append("draining")
+
+        def on_halt(*_):
+            self._pending_signals.append("halted")
+
+        def on_reload(*_):
+            self.reload_requested = True
+            self._pending_signals.append("reload")
+
+        signal.signal(signal.SIGTERM, on_stop)
+        signal.signal(signal.SIGINT, on_stop)
+        signal.signal(signal.SIGUSR1, on_drain)
+        signal.signal(signal.SIGUSR2, on_halt)
+        signal.signal(signal.SIGHUP, on_reload)
 
     def serve(self):
-        def stop(*_):
-            self.stopping = True
-            self.change_state("draining")
-
-        signal.signal(signal.SIGTERM, stop)
-        signal.signal(signal.SIGINT, stop)
-        signal.signal(signal.SIGUSR1, lambda *_: self.change_state("draining"))
-        signal.signal(signal.SIGUSR2, lambda *_: self.change_state("halted"))
-        signal.signal(signal.SIGHUP, lambda *_: setattr(self, "reload_requested", True))
-        print('{"event":"proxy_ready","version":"1.0.0"}', flush=True)
+        self._install_signal_handlers()
+        print(json.dumps({"event": "proxy_ready", "version": VERSION}), flush=True)
         try:
             while not self.stopping:
-                if self.reload_requested:
-                    self.reload_requested = False
-                    self.reload()
+                self._process_signals()
+                if self.stopping:
+                    break
                 self.write_health()
                 try:
                     raw, peer = self.listener.accept()
@@ -208,9 +262,14 @@ class Server:
                     except BaseException:
                         self.workers.discard(worker)
                         self.sessions.pop(token, None)
+                        session["sockets"] = []
                         raw.close()
                         raise
         finally:
+            if "halted" in self._pending_signals:
+                self.change_state("halted")
+            elif self.state == "active":
+                self.change_state("draining")
             self.listener.close()
             deadline = time.monotonic() + self.config.drain_timeout
             while self.sessions and time.monotonic() < deadline:
@@ -345,6 +404,7 @@ class Server:
         request_id = "unknown"
         terminal = "tls_rejected"
         counts = [0, 0]
+        admitted = False
         start = time.monotonic()
         try:
             # One absolute deadline covers TLS handshake plus complete framed header.
@@ -375,18 +435,22 @@ class Server:
                 family = socket.AF_INET if cfg.source_address.version == 4 else socket.AF_INET6
                 remote = socket.socket(family, socket.SOCK_STREAM)
                 with self.lock:
+                    if session["closed"]:
+                        raise Rejected("proxy_not_active")
                     session["sockets"].append(remote)
                 remote.settimeout(cfg.connect_timeout)
                 remote.bind((cfg.source_ip, 0))
                 remote.connect((dest, 25))
-                if session["closed"]:
-                    raise Rejected("proxy_not_active")
+                with self.lock:
+                    if session["closed"]:
+                        raise Rejected("proxy_not_active")
             except (Rejected, OSError) as e:
                 reason = str(e) if isinstance(e, Rejected) else "destination_connect_failed"
                 self.response(tls, cfg, request_id, "rejected", reason)
                 terminal = reason
                 return
             self.response(tls, cfg, request_id, "accepted", "connection_admitted")
+            admitted = True
             counts, terminal = relay(
                 tls,
                 remote,
@@ -406,6 +470,13 @@ class Server:
         except OSError:
             terminal = "connection_closed"
         finally:
+            with self.lock:
+                self.sessions.pop(token, None)
+                session["sockets"] = []
+                if admitted:
+                    self.completed += 1
+                else:
+                    self.rejected += 1
             for sock in (remote, tls, raw):
                 if sock is not None:
                     try:
@@ -413,9 +484,7 @@ class Server:
                     except OSError:
                         pass
             with self.lock:
-                self.sessions.pop(token, None)
                 self.workers.discard(threading.current_thread())
-                self.completed += 1
             evidence = {
                 "schema": "aegis.egress_proxy.connection.v1",
                 "request_id": request_id,
