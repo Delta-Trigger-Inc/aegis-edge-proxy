@@ -145,21 +145,20 @@ class Server:
             os.replace(temp, p)
         return True
 
-    def close_sessions(self, predicate=lambda s: True):
+    def close_sessions(self):
         with self.lock:
             for session in tuple(self.sessions.values()):
-                if predicate(session):
-                    session["closed"] = True
-                    for sock in tuple(session["sockets"]):
-                        # shutdown on the underlying descriptor wakes reads; only
-                        # the owning worker manipulates the SSL object itself.
-                        try:
-                            fd = sock.fileno()
-                            if fd >= 0:
-                                with socket.socket(fileno=os.dup(fd)) as raw:
-                                    raw.shutdown(socket.SHUT_RDWR)
-                        except OSError:
-                            pass
+                session["closed"] = True
+                for sock in tuple(session["sockets"]):
+                    # shutdown on the underlying descriptor wakes reads; only
+                    # the owning worker manipulates the SSL object itself.
+                    try:
+                        fd = sock.fileno()
+                        if fd >= 0:
+                            with socket.socket(fileno=os.dup(fd)) as raw:
+                                raw.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
 
     def change_state(self, state, *, from_reload=False):
         with self.lock:
