@@ -42,7 +42,8 @@ def owned_rules(output, comment):
     for line in output.splitlines():
         parts = shlex.split(line)
         if parts[:2] == ["-A", "POSTROUTING"] and "--comment" in parts:
-            if parts[parts.index("--comment") + 1] == comment:
+            index = parts.index("--comment")
+            if index + 1 < len(parts) and parts[index + 1] == comment:
                 yield parts
 
 
@@ -60,7 +61,11 @@ def apply(container, *, remove=False, run=subprocess.run):
         prefix + ["-S", "POSTROUTING"], check=True, capture_output=True, text=True
     ).stdout
     for rule in owned_rules(existing, comment):
-        source = rule[rule.index("-s") + 1] if "-s" in rule else ""
+        source = ""
+        if "-s" in rule:
+            source_index = rule.index("-s")
+            if source_index + 1 < len(rule):
+                source = rule[source_index + 1]
         if remove or source != address + "/32":
             run(prefix + ["-D", *rule[1:]], check=True, capture_output=True, text=True)
     if not remove:

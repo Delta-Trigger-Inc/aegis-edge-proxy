@@ -1,4 +1,4 @@
-FROM debian:bookworm-slim
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 ARG AEGIS_INBOUND_REVISION=unknown
 LABEL org.opencontainers.image.title="AEGIS inbound domain receiver" \
       org.opencontainers.image.version="0.1.0-inbound.2" \

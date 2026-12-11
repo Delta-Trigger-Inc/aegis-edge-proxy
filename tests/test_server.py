@@ -1,18 +1,25 @@
+import hashlib
 import ipaddress
 import json
+import os
+import signal
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from cryptography.hazmat.primitives import serialization
 
-from proxy_runtime import _native_request, _signed
+import proxy as proxy_cli
+from proxy_runtime import _native_request, _send_frame, _signed
 from server import Rejected, Server
-from server_config import load
+from server_config import VERSION, load
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -243,3 +250,411 @@ def test_reload_generation_and_halt_invalidate_admission(pair):
     s.state = "draining"
     with pytest.raises(Rejected, match="not_active"):
         s.admit(r, b"bound-channel", key, ipaddress.ip_address("127.0.0.1"), c, session)
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
+
+
+def _make_server(pair):
+    out, p, cfg = pair
+    cfg["listen_port"] = _free_port()
+    p.write_text(json.dumps(cfg))
+    srv = Server(str(p), allow_test=True)
+    return out, p, cfg, srv
+
+
+def test_failed_reload_logs_reason_and_recovers_on_subsequent_valid_reload(pair, capsys):
+    _, p, cfg, srv = _make_server(pair)
+    try:
+        p.write_text('{"broken": true}')
+        srv.reload()
+        assert srv.state == "halted"
+        assert srv.last_reload_ok is False
+        rejected_log = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert rejected_log["event"] == "configuration_reload_rejected"
+        assert rejected_log["error_type"] == "ValueError"
+        assert "configuration_schema_invalid" in rejected_log["reason"]
+
+        p.write_text(json.dumps(cfg))
+        srv.reload()
+        assert srv.state == "active"
+        assert srv.last_reload_ok is True
+        reloaded_log = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+        assert reloaded_log["event"] == "configuration_reloaded"
+    finally:
+        srv.listener.close()
+
+
+def test_valid_reload_does_not_override_explicit_administrative_halt(pair):
+    _, p, cfg, srv = _make_server(pair)
+    try:
+        srv.change_state("halted")
+        srv.reload()
+        assert srv.last_reload_ok is True
+        assert srv.state == "halted"
+    finally:
+        srv.listener.close()
+
+
+def test_signal_handlers_defer_state_mutations_until_main_loop(pair, monkeypatch):
+    _, _, _, srv = _make_server(pair)
+    handlers = {}
+    monkeypatch.setattr(signal, "signal", lambda sig, fn: handlers.__setitem__(sig, fn))
+    try:
+        srv._install_signal_handlers()
+        # Hold the lock on a background thread and prove handlers do not touch
+        # self.lock or mutate self.state directly.
+        entered = threading.Event()
+        release = threading.Event()
+
+        def hold_lock():
+            with srv.lock:
+                entered.set()
+                release.wait(timeout=5)
+
+        holder = threading.Thread(target=hold_lock, daemon=True)
+        holder.start()
+        assert entered.wait(timeout=2)
+        try:
+            handlers[signal.SIGUSR1](signal.SIGUSR1, None)
+            handlers[signal.SIGUSR2](signal.SIGUSR2, None)
+            handlers[signal.SIGHUP](signal.SIGHUP, None)
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            assert srv.state == "active"
+            assert srv.stopping is True
+            assert srv.reload_requested is True
+        finally:
+            release.set()
+            holder.join(timeout=2)
+
+        # Process queued signals on main loop.
+        srv.stopping = False
+        srv._pending_signals.clear()
+        srv.reload_requested = False
+        handlers[signal.SIGUSR1](signal.SIGUSR1, None)
+        assert srv.state == "active"
+        srv._process_signals()
+        assert srv.state == "draining"
+
+        handlers[signal.SIGUSR2](signal.SIGUSR2, None)
+        assert srv.state == "draining"
+        srv._process_signals()
+        assert srv.state == "halted"
+    finally:
+        srv.listener.close()
+
+
+def test_handle_removes_session_before_closing_socket(pair, monkeypatch):
+    _, _, _, srv = _make_server(pair)
+    try:
+        raw_left, raw_right = socket.socketpair()
+        token = object()
+        observed = {}
+
+        class TrackingSocket:
+            def __init__(self, wrapped):
+                self._wrapped = wrapped
+
+            def settimeout(self, timeout):
+                self._wrapped.settimeout(timeout)
+
+            def fileno(self):
+                return self._wrapped.fileno()
+
+            def close(self):
+                observed["in_sessions_during_close"] = token in srv.sessions
+                observed["session_sockets_during_close"] = list(session["sockets"])
+                self._wrapped.close()
+
+        tracked = TrackingSocket(raw_left)
+        session = {
+            "sockets": [tracked],
+            "closed": False,
+            "generation": srv.generation,
+        }
+        srv.sessions[token] = session
+        raw_right.close()
+
+        class FailingTLSContext:
+            def wrap_socket(self, sock, server_side=True):
+                raise ssl.SSLError("simulated_handshake_failure")
+
+        monkeypatch.setattr(srv.config, "tls_context", FailingTLSContext())
+        srv.handle(token, session, tracked, ipaddress.ip_address("127.0.0.1"), srv.config)
+
+        assert observed["in_sessions_during_close"] is False
+        assert observed["session_sockets_during_close"] == []
+        assert token not in srv.sessions
+        assert srv.rejected == 1
+        assert srv.completed == 0
+    finally:
+        srv.listener.close()
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["revoked_cert", "bad_signature", "expired_request", "disallowed_destination"],
+)
+def test_post_tls_rejections_increment_rejected_not_completed(pair, case):
+    out, _, _, srv = _make_server(pair)
+    try:
+        edge = out / "edge"
+        client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        client_ctx.load_verify_locations(str(edge / "ca.pem"))
+        client_ctx.load_cert_chain(str(edge / "client.pem"), str(edge / "client.key"))
+
+        s_sock, c_sock = socket.socketpair()
+        token = object()
+        session = {
+            "sockets": [s_sock],
+            "closed": False,
+            "generation": srv.generation,
+        }
+        srv.sessions[token] = session
+
+        if case == "revoked_cert":
+            srv.config.client_keys = {}
+
+        def client_side():
+            try:
+                with client_ctx.wrap_socket(c_sock, server_hostname="proxy.test") as tls_c:
+                    if case == "revoked_cert":
+                        tls_c.settimeout(2)
+                        tls_c.recv(16)
+                        return
+                    a = SimpleNamespace(
+                        edge_id=srv.config.edge_id,
+                        proxy_id=srv.config.proxy_id,
+                        endpoint_id=srv.config.endpoint_id,
+                        configuration_version=srv.config.configuration_version,
+                        edge_signing_key=str(edge / "edge-signing.key"),
+                    )
+                    req = _native_request(
+                        a,
+                        destination=(
+                            "127.0.0.2" if case == "disallowed_destination" else "127.0.0.1"
+                        ),
+                        destination_port=25,
+                        channel_binding=tls_c.get_channel_binding("tls-unique"),
+                    )
+                    if case == "bad_signature":
+                        req["signature"] = "A" * 86
+                    elif case == "expired_request":
+                        private = serialization.load_pem_private_key(
+                            (edge / "edge-signing.key").read_bytes(), password=None
+                        )
+                        req = resign(
+                            req,
+                            private,
+                            issued_at=int(time.time()) - 20,
+                            expires_at=int(time.time()) - 10,
+                        )
+                    _send_frame(tls_c, req)
+                    tls_c.settimeout(2)
+                    tls_c.recv(4096)
+            except OSError:
+                pass
+
+        t = threading.Thread(target=client_side, daemon=True)
+        t.start()
+        srv.handle(token, session, s_sock, ipaddress.ip_address("127.0.0.1"), srv.config)
+        t.join(timeout=5)
+
+        assert srv.rejected == 1
+        assert srv.completed == 0
+    finally:
+        srv.listener.close()
+
+
+def test_version_read_from_version_file(pair):
+    _, _, _, srv = _make_server(pair)
+    try:
+        expected = (ROOT / "VERSION").read_text().strip()
+        assert VERSION == expected
+        health = json.loads(Path(srv.config.health_file).read_text())
+        assert health["version"] == expected
+    finally:
+        srv.listener.close()
+
+
+def test_health_cli_honors_config_health_file_and_ntp_backstep(tmp_path):
+    custom_health = tmp_path / "custom" / "health.json"
+    custom_health.parent.mkdir()
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(json.dumps({"health_file": str(custom_health)}))
+
+    def write_health(observed_at, **overrides):
+        payload = {
+            "schema": "aegis.proxy.health.v1",
+            "version": VERSION,
+            "state": "active",
+            "pid": os.getpid(),
+            "observed_at": observed_at,
+            "uptime_seconds": 5,
+            "active_connections": 0,
+            "maximum_connections": 2,
+            "configuration_digest": hashlib.sha256(b"cfg").hexdigest(),
+            "configuration_version": "1",
+            "reload_ok": True,
+            "completed_connections": 0,
+            "rejected_connections": 0,
+            "certificate_expires_at": (datetime.now(UTC) + timedelta(days=30)).isoformat(),
+            **overrides,
+        }
+        custom_health.write_text(json.dumps(payload))
+
+    # Normal healthy check via custom --config path
+    write_health(time.time())
+    proxy_cli.check_health(str(cfg_path))
+
+    # Slight backward NTP clock step (-1.5s) is tolerated
+    write_health(time.time() + 1.5)
+    proxy_cli.check_health(str(cfg_path))
+
+    # Backward clock step beyond 2s tolerance fails
+    write_health(time.time() + 2.5)
+    with pytest.raises(SystemExit):
+        proxy_cli.check_health(str(cfg_path))
+
+    # Stale health file beyond max_age fails
+    write_health(time.time() - 6.0)
+    with pytest.raises(SystemExit):
+        proxy_cli.check_health(str(cfg_path))
+
+    # CLI invocation honors --config's health_file
+    write_health(time.time() + 1.0)
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "proxy.py"), "--config", str(cfg_path), "--health"],
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 0, res.stderr
+
+
+def test_write_health_throttles_steady_state_and_flushes_transitions(pair, monkeypatch):
+    import server as server_mod
+
+    clock = [100.0]
+    monkeypatch.setattr(server_mod.time, "monotonic", lambda: clock[0])
+
+    replaces = 0
+    orig_replace = server_mod.os.replace
+
+    def counting_replace(src, dst):
+        nonlocal replaces
+        replaces += 1
+        return orig_replace(src, dst)
+
+    monkeypatch.setattr(server_mod.os, "replace", counting_replace)
+
+    _, p, cfg, srv = _make_server(pair)
+    try:
+        # Startup wrote health immediately.
+        assert replaces == 1
+
+        # Steady-state calls within 1 second are throttled.
+        clock[0] = 100.2
+        assert srv.write_health() is False
+        clock[0] = 100.99
+        assert srv.write_health() is False
+        assert replaces == 1
+
+        # Once 1 second elapses, steady-state heartbeat writes once.
+        clock[0] = 101.0
+        assert srv.write_health() is True
+        assert replaces == 2
+
+        # Reaching connection capacity flushes immediately once, then stays throttled.
+        clock[0] = 101.05
+        for idx in range(srv.config.maximum_connections):
+            srv.sessions[idx] = {"sockets": [], "closed": False, "generation": srv.generation}
+        assert srv.write_health() is True
+        assert replaces == 3
+        assert json.loads(Path(srv.config.health_file).read_text())["active_connections"] == (
+            srv.config.maximum_connections
+        )
+        # Rapid capacity churn within <1s does not bypass throttling.
+        clock[0] = 101.10
+        srv.sessions.clear()
+        assert srv.write_health() is False
+        for idx in range(srv.config.maximum_connections):
+            srv.sessions[idx] = {"sockets": [], "closed": False, "generation": srv.generation}
+        assert srv.write_health() is False
+        assert replaces == 3
+        srv.sessions.clear()
+
+        # State transitions write immediately even within the throttle window.
+        clock[0] = 101.15
+        srv.change_state("draining")
+        assert replaces == 4
+        assert json.loads(Path(srv.config.health_file).read_text())["state"] == "draining"
+
+        # Reload writes immediately even within the throttle window.
+        clock[0] = 101.20
+        p.write_text(json.dumps(cfg))
+        srv.reload()
+        assert replaces == 5
+
+        # Explicit forced write (shutdown) always writes immediately.
+        clock[0] = 101.21
+        assert srv.write_health(force=True) is True
+        assert replaces == 6
+    finally:
+        srv.listener.close()
+
+
+def test_replay_cache_deque_pruning_and_out_of_order_expiry(pair, monkeypatch):
+    import server as server_mod
+
+    now = [1_700_000_000]
+    monkeypatch.setattr(server_mod.time, "time", lambda: float(now[0]))
+
+    s, c, r, key, private, session = policy(pair)
+    c.maximum_connections = 1  # capacity = 64
+    peer = ipaddress.ip_address("127.0.0.1")
+
+    def make_req(request_id: str, ttl: int):
+        return resign(
+            r,
+            private,
+            request_id=request_id,
+            issued_at=now[0],
+            expires_at=now[0] + ttl,
+        )
+
+    # Long-TTL head entry followed by shorter-TTL entries.
+    s.admit(make_req("long-head-0001", 30), b"bound-channel", key, peer, c, session)
+    s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
+
+    # Duplicate before expiry is rejected.
+    now[0] += 1
+    with pytest.raises(Rejected, match="replayed"):
+        s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
+
+    # After short entry expires (still behind long head in deque), reuse is admitted.
+    now[0] += 2
+    s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
+
+    # Fill to capacity with short-lived entries behind long-head-0001, then let them expire.
+    for idx in range(62):
+        s.admit(make_req(f"burst-req-{idx:04d}", 2), b"bound-channel", key, peer, c, session)
+    assert len(s.replays) == 64
+
+    # While all 64 are live, the 65th hits capacity.
+    with pytest.raises(Rejected, match="capacity_reached"):
+        s.admit(make_req("overflow-0001", 5), b"bound-channel", key, peer, c, session)
+
+    # Once short entries expire (even while long-head-0001 is still live), compaction frees slots.
+    now[0] += 3
+    s.admit(make_req("after-compact-01", 5), b"bound-channel", key, peer, c, session)
+    assert set(s.replays) == {"long-head-0001", "after-compact-01"}
+
+    # Advancing past all expiries drains the deque head in O(1) amortized.
+    now[0] += 35
+    s.admit(make_req("fresh-req-0001", 10), b"bound-channel", key, peer, c, session)
+    assert set(s.replays) == {"fresh-req-0001"}
+    assert len(s._replay_order) == 1
