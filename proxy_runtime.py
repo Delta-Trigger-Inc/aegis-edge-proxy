@@ -8,6 +8,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import re
 import socket
 import ssl
 import struct
@@ -27,7 +28,8 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import (
 )
 
 MAX_FRAME_BYTES = 4096
-PROTOCOL_VERSION = "aegis-egress-v1"
+PROTOCOL_VERSION = "aegis-egress-v2"
+LEGACY_VERSION = "aegis-egress-v1"
 _CREDENTIAL_CACHE_MAX_ENTRIES = 128
 
 _T = TypeVar("_T")
@@ -200,6 +202,7 @@ def _build_client_context(
     if cert_path is not None and key_path is not None:
         context.load_cert_chain(cert_path, key_path)
     context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.set_alpn_protocols([PROTOCOL_VERSION])
     return context
 
 
@@ -254,12 +257,12 @@ def _native_request(
     destination: str,
     destination_port: int,
     channel_binding: bytes,
+    challenge: str | None,
     request_id: str | None = None,
     signing_key: Ed25519PrivateKey | None = None,
 ) -> dict[str, Any]:
-    issued_at = int(time.time())
     values = {
-        "version": PROTOCOL_VERSION,
+        "version": PROTOCOL_VERSION if challenge is not None else LEGACY_VERSION,
         "request_id": request_id or uuid.uuid4().hex,
         "edge_id": args.edge_id,
         "proxy_id": args.proxy_id,
@@ -267,12 +270,83 @@ def _native_request(
         "configuration_version": args.configuration_version,
         "destination_ip": str(ipaddress.ip_address(destination)),
         "destination_port": destination_port,
-        "issued_at": issued_at,
-        "expires_at": issued_at + 20,
         "channel_binding": _encode(hashlib.sha256(channel_binding).digest()),
     }
+    if challenge is not None:
+        values["challenge"] = challenge
+    else:
+        issued_at = int(time.time())
+        values.update(issued_at=issued_at, expires_at=issued_at + 20)
     key = signing_key if signing_key is not None else _private_key(args.edge_signing_key)
     return _signed(values, key)
+
+
+def _request_digest(request: Mapping[str, Any]) -> str:
+    return _encode(hashlib.sha256(_canonical(request)).digest())
+
+
+def _exchange(connection, args, destination, destination_port, request_id, signing_key, verify_key):
+    """One authenticated negotiation, one absolute deadline, no retry on handshake failure."""
+    deadline = time.monotonic() + args.header_timeout
+    binding = connection.get_channel_binding("tls-unique")
+    if not binding:
+        raise ssl.SSLError("TLS channel binding is unavailable")
+    protocol = connection.selected_alpn_protocol()
+    challenge = None
+    if protocol == PROTOCOL_VERSION:
+        hello = _verify_signed(_receive_frame(connection, deadline=deadline), verify_key)
+        if (
+            set(hello) != {"version", "proxy_id", "challenge", "channel_binding"}
+            or hello["version"] != PROTOCOL_VERSION
+            or hello["proxy_id"] != args.proxy_id
+            or hello["channel_binding"] != _encode(hashlib.sha256(binding).digest())
+            or not isinstance(hello["challenge"], str)
+            or not re.fullmatch("[0-9a-f]{64}", hello["challenge"])
+        ):
+            raise ValueError("proxy_challenge_invalid")
+        challenge = hello["challenge"]
+    elif protocol is not None:
+        raise ValueError("proxy_protocol_invalid")
+    # Only a legacy proxy without ALPN uses the original timestamped exchange.
+    request = _native_request(
+        args,
+        destination=destination,
+        destination_port=destination_port,
+        channel_binding=(
+            b"deliberately-invalid-channel-binding" if args.channel_binding_mismatch else binding
+        ),
+        challenge=challenge,
+        request_id=request_id,
+        signing_key=signing_key,
+    )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("frame_deadline_exceeded")
+    connection.settimeout(remaining)
+    _send_frame(connection, request)
+    values = _verify_signed(_receive_frame(connection, deadline=deadline), verify_key)
+    if time.monotonic() >= deadline:
+        raise TimeoutError("frame_deadline_exceeded")
+    if values.get("request_id") != request["request_id"]:
+        raise ValueError("response_request_mismatch")
+    required = {"version", "request_id", "proxy_id", "status", "reason", "observed_at"}
+    if challenge is not None:
+        required.add("request_digest")
+        if values.get("request_digest") != _request_digest(request):
+            raise ValueError("response_request_mismatch")
+    if (
+        set(values) != required
+        or values["version"] != (PROTOCOL_VERSION if challenge is not None else LEGACY_VERSION)
+        or values["proxy_id"] != args.proxy_id
+        or values["status"] not in ("accepted", "rejected")
+        or not isinstance(values["reason"], str)
+        or not 1 <= len(values["reason"]) <= 160
+        or type(values["observed_at"]) is not int
+        or (challenge is None and abs(int(time.time()) - values["observed_at"]) > 30)
+        or (values["status"] == "accepted" and values["reason"] != "connection_admitted")
+    ):
+        raise ValueError("response_schema_invalid")
+    return values
 
 
 def _native_open(
@@ -292,39 +366,9 @@ def _native_open(
         connection = context.wrap_socket(raw, server_hostname=args.proxy_server_name)
         if track is not None:
             track(connection)
-        channel_binding = connection.get_channel_binding("tls-unique")
-        if not channel_binding:
-            raise ssl.SSLError("TLS channel binding is unavailable")
-        connection.settimeout(args.header_timeout)
-        request = _native_request(
-            args,
-            destination=destination,
-            destination_port=destination_port,
-            channel_binding=(
-                b"deliberately-invalid-channel-binding"
-                if args.channel_binding_mismatch
-                else channel_binding
-            ),
-            request_id=request_id,
-            signing_key=signing_key,
+        values = _exchange(
+            connection, args, destination, destination_port, request_id, signing_key, verify_key
         )
-        _send_frame(connection, request)
-        response = _receive_frame(connection, deadline=time.monotonic() + args.header_timeout)
-        values = _verify_signed(response, verify_key)
-        if values.get("request_id") != request["request_id"]:
-            raise ValueError("response_request_mismatch")
-        if (
-            set(values) != {"version", "request_id", "proxy_id", "status", "reason", "observed_at"}
-            or values["version"] != PROTOCOL_VERSION
-            or values["proxy_id"] != args.proxy_id
-            or values["status"] not in {"accepted", "rejected"}
-            or not isinstance(values["reason"], str)
-            or not 1 <= len(values["reason"]) <= 160
-            or type(values["observed_at"]) is not int
-            or abs(int(time.time()) - values["observed_at"]) > 30
-            or (values["status"] == "accepted" and values["reason"] != "connection_admitted")
-        ):
-            raise ValueError("response_schema_invalid")
         connection.settimeout(None)
         return connection, values
     except Exception:

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,7 +18,7 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 
 import proxy as proxy_cli
-from proxy_runtime import _native_request, _send_frame, _signed
+from proxy_runtime import PROTOCOL_VERSION, _native_request, _receive_frame, _send_frame, _signed
 from server import Rejected, Server
 from server_config import VERSION, load
 
@@ -72,6 +73,7 @@ def policy(pair):
     s.state = "active"
     s.generation = 1
     s.replays = {}
+    s._replay_order = deque()
     a = SimpleNamespace(
         edge_id=c.edge_id,
         proxy_id=c.proxy_id,
@@ -84,12 +86,18 @@ def policy(pair):
         destination="127.0.0.1",
         destination_port=25,
         channel_binding=b"bound-channel",
+        challenge="a" * 64,
     )
     key = next(iter(c.client_keys.values()))
     private = serialization.load_pem_private_key(
         (out / "edge/edge-signing.key").read_bytes(), password=None
     )
-    session = {"closed": False, "generation": 1}
+    session = {
+        "closed": False,
+        "generation": 1,
+        "challenge": req["challenge"],
+        "deadline": time.monotonic() + 5,
+    }
     return s, c, req, key, private, session
 
 
@@ -133,6 +141,13 @@ def test_exact_signed_admission_and_replay(pair):
         s.admit(r, b"bound-channel", key, ipaddress.ip_address("127.0.0.1"), c, session)[0]
         == "127.0.0.1"
     )
+    with pytest.raises(Rejected, match="challenge_invalid"):
+        s.admit(r, b"bound-channel", key, ipaddress.ip_address("127.0.0.1"), c, session)
+    session["challenge"] = "b" * 64
+    with pytest.raises(Rejected, match="challenge_invalid"):
+        s.admit(r, b"bound-channel", key, ipaddress.ip_address("127.0.0.1"), c, session)
+    session["challenge"] = "c" * 64
+    r = resign(r, private, challenge=session["challenge"])
     with pytest.raises(Rejected, match="replayed"):
         s.admit(r, b"bound-channel", key, ipaddress.ip_address("127.0.0.1"), c, session)
 
@@ -143,6 +158,9 @@ def test_exact_signed_admission_and_replay(pair):
         {"destination_port": True},
         {"destination_port": 443},
         {"issued_at": True},
+        {"version": "aegis-egress-v1"},
+        {"challenge": None},
+        {"challenge": "d" * 64},
         {"expires_at": 0},
         {"expires_at": int(time.time()) + 90},
         {"request_id": "recipient@example.com"},
@@ -208,6 +226,7 @@ def test_public_mx_and_explicit_deny_policy(pair):
         s.admit(r, b"bound-channel", key, ipaddress.ip_address("9.9.9.9"), c, session)[0]
         == "1.1.1.1"
     )
+    session["challenge"] = r["challenge"]
     c.denied_destination_cidrs = (ipaddress.ip_network("1.1.1.0/24"),)
     with pytest.raises(Rejected, match="destination"):
         s.admit(r, b"bound-channel", key, ipaddress.ip_address("9.9.9.9"), c, session)
@@ -247,6 +266,7 @@ def test_reload_generation_and_halt_invalidate_admission(pair):
     with pytest.raises(Rejected, match="not_active"):
         s.admit(r, b"bound-channel", key, ipaddress.ip_address("127.0.0.1"), c, session)
     session["generation"] = 1
+    session["challenge"] = r["challenge"]
     s.state = "draining"
     with pytest.raises(Rejected, match="not_active"):
         s.admit(r, b"bound-channel", key, ipaddress.ip_address("127.0.0.1"), c, session)
@@ -396,7 +416,7 @@ def test_handle_removes_session_before_closing_socket(pair, monkeypatch):
 
 @pytest.mark.parametrize(
     "case",
-    ["revoked_cert", "bad_signature", "expired_request", "disallowed_destination"],
+    ["revoked_cert", "bad_signature", "wrong_challenge", "disallowed_destination", "no_alpn"],
 )
 def test_post_tls_rejections_increment_rejected_not_completed(pair, case):
     out, _, _, srv = _make_server(pair)
@@ -404,6 +424,8 @@ def test_post_tls_rejections_increment_rejected_not_completed(pair, case):
         edge = out / "edge"
         client_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         client_ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+        if case != "no_alpn":
+            client_ctx.set_alpn_protocols([PROTOCOL_VERSION])
         client_ctx.load_verify_locations(str(edge / "ca.pem"))
         client_ctx.load_cert_chain(str(edge / "client.pem"), str(edge / "client.key"))
 
@@ -422,7 +444,7 @@ def test_post_tls_rejections_increment_rejected_not_completed(pair, case):
         def client_side():
             try:
                 with client_ctx.wrap_socket(c_sock, server_hostname="proxy.test") as tls_c:
-                    if case == "revoked_cert":
+                    if case in {"revoked_cert", "no_alpn"}:
                         tls_c.settimeout(2)
                         tls_c.recv(16)
                         return
@@ -435,6 +457,7 @@ def test_post_tls_rejections_increment_rejected_not_completed(pair, case):
                     )
                     req = _native_request(
                         a,
+                        challenge=_receive_frame(tls_c)["challenge"],
                         destination=(
                             "127.0.0.2" if case == "disallowed_destination" else "127.0.0.1"
                         ),
@@ -443,15 +466,14 @@ def test_post_tls_rejections_increment_rejected_not_completed(pair, case):
                     )
                     if case == "bad_signature":
                         req["signature"] = "A" * 86
-                    elif case == "expired_request":
+                    elif case == "wrong_challenge":
                         private = serialization.load_pem_private_key(
                             (edge / "edge-signing.key").read_bytes(), password=None
                         )
                         req = resign(
                             req,
                             private,
-                            issued_at=int(time.time()) - 20,
-                            expires_at=int(time.time()) - 10,
+                            challenge="0" * 64,
                         )
                     _send_frame(tls_c, req)
                     tls_c.settimeout(2)
@@ -607,54 +629,37 @@ def test_write_health_throttles_steady_state_and_flushes_transitions(pair, monke
         srv.listener.close()
 
 
-def test_replay_cache_deque_pruning_and_out_of_order_expiry(pair, monkeypatch):
-    import server as server_mod
+def test_challenge_times_out_before_admission(pair):
+    s, c, req, key, _, session = policy(pair)
+    session["deadline"] = time.monotonic() - 1
+    with pytest.raises(Rejected, match="header_timeout"):
+        s.admit(req, b"bound-channel", key, ipaddress.ip_address("127.0.0.1"), c, session)
+    assert not s.replays
 
-    now = [1_700_000_000]
-    monkeypatch.setattr(server_mod.time, "time", lambda: float(now[0]))
+
+def test_replay_retention_uses_elapsed_time_and_is_bounded(pair, monkeypatch):
+    import server
 
     s, c, r, key, private, session = policy(pair)
-    c.maximum_connections = 1  # capacity = 64
+    now = [100]
+    monkeypatch.setattr(server, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    c.maximum_connections = 1
     peer = ipaddress.ip_address("127.0.0.1")
 
-    def make_req(request_id: str, ttl: int):
-        return resign(
-            r,
-            private,
-            request_id=request_id,
-            issued_at=now[0],
-            expires_at=now[0] + ttl,
-        )
+    def admit(idx):
+        session.update(challenge=f"{idx:064x}", deadline=now[0] + 5)
+        req = resign(r, private, request_id=f"request-{idx}", challenge=session["challenge"])
+        s.admit(req, b"bound-channel", key, peer, c, session)
 
-    # Long-TTL head entry followed by shorter-TTL entries.
-    s.admit(make_req("long-head-0001", 30), b"bound-channel", key, peer, c, session)
-    s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
-
-    # Duplicate before expiry is rejected.
-    now[0] += 1
-    with pytest.raises(Rejected, match="replayed"):
-        s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
-
-    # After short entry expires (still behind long head in deque), reuse is admitted.
-    now[0] += 2
-    s.admit(make_req("short-req-0001", 2), b"bound-channel", key, peer, c, session)
-
-    # Fill to capacity with short-lived entries behind long-head-0001, then let them expire.
-    for idx in range(62):
-        s.admit(make_req(f"burst-req-{idx:04d}", 2), b"bound-channel", key, peer, c, session)
+    for idx in range(64):
+        admit(idx)
     assert len(s.replays) == 64
-
-    # While all 64 are live, the 65th hits capacity.
+    now[0] += 29
+    with pytest.raises(Rejected, match="replayed"):
+        admit(0)
     with pytest.raises(Rejected, match="capacity_reached"):
-        s.admit(make_req("overflow-0001", 5), b"bound-channel", key, peer, c, session)
-
-    # Once short entries expire (even while long-head-0001 is still live), compaction frees slots.
-    now[0] += 3
-    s.admit(make_req("after-compact-01", 5), b"bound-channel", key, peer, c, session)
-    assert set(s.replays) == {"long-head-0001", "after-compact-01"}
-
-    # Advancing past all expiries drains the deque head in O(1) amortized.
-    now[0] += 35
-    s.admit(make_req("fresh-req-0001", 10), b"bound-channel", key, peer, c, session)
-    assert set(s.replays) == {"fresh-req-0001"}
+        admit(65)
+    now[0] += 2
+    admit(65)
+    assert set(s.replays) == {"request-65"}
     assert len(s._replay_order) == 1

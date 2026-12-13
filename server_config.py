@@ -18,6 +18,8 @@ from cryptography import x509
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from proxy_runtime import PROTOCOL_VERSION
+
 LIMIT = 262144
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
 VERSION = (Path(__file__).resolve().parent / "VERSION").read_text().strip()
@@ -182,6 +184,7 @@ def load(path, *, allow_test=False):
         read_file(v[k], secret=k.endswith("key"))
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols([PROTOCOL_VERSION])
     ctx.verify_mode = ssl.CERT_REQUIRED
     ctx.verify_flags |= ssl.VERIFY_X509_STRICT
     ctx.load_cert_chain(v["server_cert"], v["server_key"])

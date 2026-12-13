@@ -10,7 +10,7 @@ COPY scripts/renew_pair.py /app/renew_pair.py
 USER 10001:10001
 ENV PYTHONPATH=/opt/site-packages:/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ARG SOURCE_REVISION=unknown
-LABEL org.opencontainers.image.title="AEGIS Edge Proxy" org.opencontainers.image.version="1.0.0" org.opencontainers.image.revision="${SOURCE_REVISION}" org.opencontainers.image.source="https://github.com/Delta-Trigger-Inc/aegis-edge-proxy"
+LABEL org.opencontainers.image.title="AEGIS Edge Proxy" org.opencontainers.image.version="2.0.0-rc.1" org.opencontainers.image.revision="${SOURCE_REVISION}" org.opencontainers.image.source="https://github.com/Delta-Trigger-Inc/aegis-edge-proxy"
 HEALTHCHECK --interval=5s --timeout=2s --start-period=5s --retries=3 CMD ["/usr/bin/python3", "/app/proxy.py", "--health"]
 STOPSIGNAL SIGTERM
 ENTRYPOINT ["/usr/bin/python3", "/app/proxy.py"]

@@ -1,5 +1,10 @@
 # Production installation
 
+The archive examples below are for the published 1.0.0 release. For the
+2.0.0-rc.1 source candidate, use the tested image built at the intended
+revision and follow the [client-first rollout](README.md#upgrade-order-and-authentication).
+Do not pair a v2 server with a v1-only Edge or renewal client.
+
 Use a maintained Linux host (Ubuntu 24.04 LTS or later is recommended), synchronized
 clock, an assigned public source IP, outbound TCP 25, and Docker Engine with Compose
 v2+. Follow [Docker's supported OS/install instructions](https://docs.docker.com/engine/install/ubuntu/).

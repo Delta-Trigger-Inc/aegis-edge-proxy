@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import signal
 import socket
 import ssl
@@ -20,7 +21,14 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from bounded_stream import relay
-from proxy_runtime import PROTOCOL_VERSION, _canonical, _encode, _signed, _verify_signed
+from proxy_runtime import (
+    PROTOCOL_VERSION,
+    _encode,
+    _request_digest,
+    _send_frame,
+    _signed,
+    _verify_signed,
+)
 from server_config import VERSION, load, read_file
 
 
@@ -370,8 +378,7 @@ class Server:
             "configuration_version",
             "destination_ip",
             "destination_port",
-            "issued_at",
-            "expires_at",
+            "challenge",
             "channel_binding",
         }
         if set(v) != required or v["version"] != PROTOCOL_VERSION:
@@ -384,16 +391,13 @@ class Server:
             raise Rejected("request_id_invalid")
         if not binding or v["channel_binding"] != _encode(hashlib.sha256(binding).digest()):
             raise Rejected("channel_binding_invalid")
-        now = int(time.time())
-        issued, expires = v["issued_at"], v["expires_at"]
-        if (
-            type(issued) is not int
-            or type(expires) is not int
-            or not 1 <= expires - issued <= 30
-            or issued > now + 5
-            or expires <= now
-        ):
-            raise Rejected("request_expired")
+        # One frame per connection, including rejected probes. A challenge is
+        # private to this session and can never authorize a second request.
+        challenge = session.pop("challenge", None)
+        if not challenge or v["challenge"] != challenge:
+            raise Rejected("challenge_invalid")
+        if time.monotonic() >= session["deadline"]:
+            raise Rejected("header_timeout")
         if type(v["destination_port"]) is not int or v["destination_port"] != 25:
             raise Rejected("destination_port_not_allowed")
         if not isinstance(v["destination_ip"], str):
@@ -426,45 +430,58 @@ class Server:
                 or session["generation"] != self.generation
             ):
                 raise Rejected("proxy_not_active")
-            order = getattr(self, "_replay_order", None)
-            if order is None:
-                order = deque()
-                self._replay_order = order
-            while order and order[0][0] < now:
-                expired_at, expired_id = order.popleft()
-                if self.replays.get(expired_id) == expired_at:
-                    del self.replays[expired_id]
-            existing = self.replays.get(request_id)
-            if existing is not None:
-                if existing >= now:
-                    raise Rejected("request_replayed")
-                del self.replays[request_id]
-            capacity = cfg.maximum_connections * 64
-            if len(self.replays) >= capacity or len(order) > capacity * 2:
-                self.replays = {k: e for k, e in self.replays.items() if e >= now}
-                order = deque((e, k) for k, e in self.replays.items())
-                self._replay_order = order
-                if len(self.replays) >= capacity:
-                    raise Rejected("request_capacity_reached")
+            # Also reject reused request IDs across distinct valid sessions.
+            # Fixed retention and insertion under one lock keep expiries in order.
+            now = time.monotonic()
+            if now >= session["deadline"]:
+                raise Rejected("header_timeout")
+            while self._replay_order and self._replay_order[0][0] <= now:
+                _, expired_id = self._replay_order.popleft()
+                del self.replays[expired_id]
+            if request_id in self.replays:
+                raise Rejected("request_replayed")
+            if len(self.replays) >= cfg.maximum_connections * 64:
+                raise Rejected("request_capacity_reached")
+            expires = now + 30
             self.replays[request_id] = expires
-            order.append((expires, request_id))
+            self._replay_order.append((expires, request_id))
         return str(destination), request_id
 
-    def response(self, tls, cfg, request_id, status, reason):
+    def challenge(self, tls, cfg, session, binding, deadline):
+        if tls.selected_alpn_protocol() != PROTOCOL_VERSION or not binding:
+            raise Rejected("proxy_protocol_invalid")
+        nonce = secrets.token_hex(32)
+        hello = _signed(
+            {
+                "version": PROTOCOL_VERSION,
+                "proxy_id": cfg.proxy_id,
+                "challenge": nonce,
+                "channel_binding": _encode(hashlib.sha256(binding).digest()),
+            },
+            cfg.signing_key,
+        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise Rejected("header_timeout")
+        session.update(challenge=nonce, deadline=deadline)
+        tls.settimeout(remaining)
+        _send_frame(tls, hello)
+
+    def response(self, tls, cfg, request_id, request, status, reason):
         value = _signed(
             {
                 "version": PROTOCOL_VERSION,
                 "request_id": request_id,
                 "proxy_id": cfg.proxy_id,
                 "status": status,
+                "request_digest": _request_digest(request),
                 "reason": reason,
                 "observed_at": int(time.time()),
             },
             cfg.signing_key,
         )
-        payload = _canonical(value)
         tls.settimeout(cfg.header_timeout)
-        tls.sendall(struct.pack("!I", len(payload)) + payload)
+        _send_frame(tls, value)
 
     def handle(self, token, session, raw, peer, cfg):
         tls = remote = None
@@ -484,6 +501,8 @@ class Server:
             key = cfg.client_keys.get(fingerprint)
             if key is None:
                 raise Rejected("client_certificate_revoked")
+            binding = tls.get_channel_binding("tls-unique")
+            self.challenge(tls, cfg, session, binding, deadline)
             request = self.frame(tls, deadline)
             if isinstance(request.get("request_id"), str) and re.fullmatch(
                 "[A-Za-z0-9_-]{8,64}", request["request_id"]
@@ -492,7 +511,7 @@ class Server:
             try:
                 dest, request_id = self.admit(
                     request,
-                    tls.get_channel_binding("tls-unique"),
+                    binding,
                     key,
                     peer,
                     cfg,
@@ -512,10 +531,10 @@ class Server:
                         raise Rejected("proxy_not_active")
             except (Rejected, OSError) as e:
                 reason = str(e) if isinstance(e, Rejected) else "destination_connect_failed"
-                self.response(tls, cfg, request_id, "rejected", reason)
+                self.response(tls, cfg, request_id, request, "rejected", reason)
                 terminal = reason
                 return
-            self.response(tls, cfg, request_id, "accepted", "connection_admitted")
+            self.response(tls, cfg, request_id, request, "accepted", "connection_admitted")
             admitted = True
             counts, terminal = relay(
                 tls,

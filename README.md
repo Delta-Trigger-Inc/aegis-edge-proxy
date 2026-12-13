@@ -1,8 +1,33 @@
-# AEGIS Edge Proxy 1.0.0
+# AEGIS Edge Proxy 2.0.0-rc.1
 
-Authenticated, source-bound SMTP egress for AEGIS Edge/Postfix. Download source and
-prebuilt Linux images from the [public release](https://github.com/Delta-Trigger-Inc/aegis-edge-proxy/releases/tag/v1.0.0).
-See [installation](INSTALL.md), [operations](OPERATIONS.md) and [test evidence](TEST-RESULTS.json).
+Authenticated, source-bound SMTP egress for AEGIS Edge/Postfix. This source candidate requires challenge-capable Edge clients. The
+[1.0.0 binary release](https://github.com/Delta-Trigger-Inc/aegis-edge-proxy/releases/tag/v1.0.0)
+and TEST-RESULTS.json cover the older timestamp protocol.
+See [installation](INSTALL.md), [operations](OPERATIONS.md) and the separately
+packaged [inbound receiver](inbound/README.md).
+
+## Upgrade order and authentication
+
+Deploy the compatible Cloud reader, Edge application, Postfix connector and Edge
+renewal tool image first. Those clients support both generations. Then replace
+one outbound proxy at a time. Keep the mounted pair and policy unchanged. Verify
+each server with the authenticated port-zero check before proceeding. For rollback,
+restore the remote proxies before downgrading any clients.
+
+On the wire, the server requires `aegis-egress-v2` negotiated in TLS 1.3 ALPN.
+After the peer certificate pin matches, the server signs a random 256-bit challenge
+for that connection. Edge verifies the signature, proxy identity and connection
+binding and signs its destination and scope with that challenge. The server
+accepts one response under the original monotonic handshake deadline. The
+signed result covers the digest of that exact request. Duplicate request IDs
+are also rejected for 30 seconds using a bounded local monotonic cache.
+
+A proxy timestamp in a v2 reply is advisory. Certificate validation still
+requires an accurate clock. On authenticated legacy connections without ALPN
+the clients retain the original v1 timestamp checks. They never retry a failed
+v2 exchange using v1. A v2 server refuses clients without v2.
+
+## Transport
 
 The proxy carries an opaque TCP stream to a literal destination IP on port 25.
 Postfix on Edge owns MX lookup, EHLO, SMTP, STARTTLS, DKIM, queueing and retries.
