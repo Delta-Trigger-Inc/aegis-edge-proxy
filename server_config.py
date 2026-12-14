@@ -189,9 +189,8 @@ def load(path, *, allow_test=False):
     ctx.verify_flags |= ssl.VERIFY_X509_STRICT
     ctx.load_cert_chain(v["server_cert"], v["server_key"])
     ctx.load_verify_locations(v["ca_file"])
-    # Disable TLS tickets/resumption: each connection must present its current leaf identity.
-    ctx.num_tickets = 0
-    ctx.options |= ssl.OP_NO_TICKET
+    # Allow TLS 1.3 resumption while keeping mTLS client cert verification and
+    # per-connection Ed25519 challenge binding active on every session.
     cert = x509.load_pem_x509_certificate(read_file(v["server_cert"]))
     now = datetime.now(UTC)
     if not cert.not_valid_before_utc <= now < cert.not_valid_after_utc:

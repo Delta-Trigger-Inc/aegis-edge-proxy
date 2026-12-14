@@ -111,7 +111,7 @@ def main():
             .public_key(key.public_key())
             .serial_number(x509.random_serial_number())
             .not_valid_before(now - datetime.timedelta(minutes=5))
-            .not_valid_after(now + datetime.timedelta(days=30))
+            .not_valid_after(now + datetime.timedelta(days=180))
             .add_extension(
                 x509.SubjectKeyIdentifier.from_public_key(key.public_key()),
                 critical=False,
@@ -213,7 +213,7 @@ def main():
                 "proxy_port": 5443,
                 "tls_server_name": a.server_name,
                 "endpoint_configuration_version": 1,
-                "certificate_expires": (now + datetime.timedelta(days=30)).isoformat(),
+                "certificate_expires": (now + datetime.timedelta(days=180)).isoformat(),
                 "sending_enabled": False,
             },
             indent=2,
@@ -222,7 +222,7 @@ def main():
     )
     print(
         "Created private pair bundle. Copy only proxy/ to its proxy host; "
-        "retain edge/ and ca/ on the trusted operator host. Leaf certificates expire in 30 days."
+        "retain edge/ and ca/ on the trusted operator host. Leaf certificates expire in 180 days."
     )
 
 

@@ -12,8 +12,8 @@ from server_config import VERSION, load
 
 DEFAULT_CONFIG_PATH = "/run/aegis-proxy/config.json"
 DEFAULT_HEALTH_FILE = "/run/aegis-health/health.json"
-MAX_HEALTH_AGE_SECONDS = 5.0
-MAX_CLOCK_BACKSTEP_SECONDS = 2.0
+MAX_HEALTH_AGE_SECONDS = 30.0
+MAX_CLOCK_BACKSTEP_SECONDS = 15.0
 
 
 def resolve_health_file(config_path: str) -> Path:

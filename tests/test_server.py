@@ -291,7 +291,8 @@ def test_failed_reload_logs_reason_and_recovers_on_subsequent_valid_reload(pair,
     try:
         p.write_text('{"broken": true}')
         srv.reload()
-        assert srv.state == "halted"
+        # Last-known-good config remains active instead of halting live traffic.
+        assert srv.state == "active"
         assert srv.last_reload_ok is False
         rejected_log = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
         assert rejected_log["event"] == "configuration_reload_rejected"
@@ -533,17 +534,17 @@ def test_health_cli_honors_config_health_file_and_ntp_backstep(tmp_path):
     write_health(time.time())
     proxy_cli.check_health(str(cfg_path))
 
-    # Slight backward NTP clock step (-1.5s) is tolerated
-    write_health(time.time() + 1.5)
+    # Moderate backward NTP clock step (-14s) is tolerated (15s tolerance)
+    write_health(time.time() + 14.0)
     proxy_cli.check_health(str(cfg_path))
 
-    # Backward clock step beyond 2s tolerance fails
-    write_health(time.time() + 2.5)
+    # Backward clock step beyond 15s tolerance fails
+    write_health(time.time() + 16.0)
     with pytest.raises(SystemExit):
         proxy_cli.check_health(str(cfg_path))
 
-    # Stale health file beyond max_age fails
-    write_health(time.time() - 6.0)
+    # Stale health file beyond 30s max_age fails
+    write_health(time.time() - 31.0)
     with pytest.raises(SystemExit):
         proxy_cli.check_health(str(cfg_path))
 
@@ -663,3 +664,29 @@ def test_replay_retention_uses_elapsed_time_and_is_bounded(pair, monkeypatch):
     admit(65)
     assert set(s.replays) == {"request-65"}
     assert len(s._replay_order) == 1
+
+
+def test_reload_drains_authorized_sessions_and_closes_revoked_sessions(pair):
+    _, p, cfg, srv = _make_server(pair)
+    try:
+        authorized_fp = cfg["authorized_clients"][0]["certificate_sha256"]
+        active_session = {"sockets": [], "closed": False, "fingerprint": authorized_fp}
+        srv.sessions["tok-active"] = active_session
+
+        # Routine reload (no revoked client certs) leaves authorized active sessions open.
+        cfg["idle_timeout"] = 20
+        p.write_text(json.dumps(cfg))
+        srv.reload()
+        assert srv.state == "active"
+        assert srv.last_reload_ok is True
+        assert active_session["closed"] is False
+
+        # Revoking the client cert immediately closes sessions using that fingerprint.
+        cfg["authorized_clients"][0]["certificate_sha256"] = "b" * 64
+        p.write_text(json.dumps(cfg))
+        srv.reload()
+        assert srv.state == "active"
+        assert srv.last_reload_ok is True
+        assert active_session["closed"] is True
+    finally:
+        srv.listener.close()

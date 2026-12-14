@@ -263,8 +263,10 @@ try:
     c = connect()
     config.write_text('{"invalid":true}')
     process.send_signal(signal.SIGHUP)
-    until(lambda: health()["state"] == "halted")
-    assert not health()["reload_ok"] and closed(c)
+    until(lambda: health()["reload_ok"] is False)
+    assert health()["state"] == "active"
+    c.sendall(b"lkg")
+    assert c.recv(3) == b"lkg"
     c.close()
     stop()
     start()

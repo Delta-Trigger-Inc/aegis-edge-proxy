@@ -153,9 +153,12 @@ class Server:
             os.replace(temp, p)
         return True
 
-    def close_sessions(self):
+    def close_sessions(self, *, fingerprints=None):
         with self.lock:
             for session in tuple(self.sessions.values()):
+                fp = session.get("fingerprint")
+                if fingerprints is not None and fp is not None and fp not in fingerprints:
+                    continue
                 session["closed"] = True
                 for sock in tuple(session["sockets"]):
                     # shutdown on the underlying descriptor wakes reads; only
@@ -196,6 +199,7 @@ class Server:
             )
             if any(getattr(old, k) != getattr(cfg, k) for k in fixed):
                 raise ValueError("restart_required_for_topology_change")
+            revoked = set(old.client_keys) - set(cfg.client_keys)
             with self.lock:
                 self.config = cfg
                 self.generation += 1
@@ -205,9 +209,10 @@ class Server:
                     self.state = "active"
                 self._halted_by_reload = False
                 self.last_reload_ok = True
-            # Terminate all sessions on policy/trust reload. This avoids retaining
-            # a tunnel under a revoked certificate or superseded destination rule.
-            self.close_sessions()
+            # Immediately terminate sessions belonging to any revoked client certificate,
+            # while letting still-authorized in-flight SMTP sessions drain cleanly.
+            if revoked:
+                self.close_sessions(fingerprints=revoked)
             self.write_health(force=True)
             print(
                 json.dumps({"event": "configuration_reloaded", "digest": cfg.digest}),
@@ -216,9 +221,9 @@ class Server:
         except Exception as exc:
             with self.lock:
                 self.last_reload_ok = False
-            # Invalid replacement configuration disables all new/existing traffic.
-            self.change_state("halted", from_reload=True)
-            self.write_health()
+            # Keep the last-known-good configuration serving live traffic instead of
+            # halting the proxy on a bad reload file; report reload_ok=false in health.
+            self.write_health(force=True)
             message = str(exc).splitlines()[0][:200] if str(exc) else type(exc).__name__
             print(
                 json.dumps(
@@ -498,6 +503,8 @@ class Server:
             with self.lock:
                 session["sockets"] = [tls]
             fingerprint = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
+            with self.lock:
+                session["fingerprint"] = fingerprint
             key = cfg.client_keys.get(fingerprint)
             if key is None:
                 raise Rejected("client_certificate_revoked")

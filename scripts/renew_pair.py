@@ -58,7 +58,7 @@ def renew(source, output):
     ca = x509.load_pem_x509_certificate((source / "ca/ca.pem").read_bytes())
     key = serialization.load_pem_private_key((source / "ca/ca.key").read_bytes(), password=None)
     now = datetime.now(UTC)
-    until = now + timedelta(days=30)
+    until = now + timedelta(days=180)
     if ca.not_valid_before_utc > now or ca.not_valid_after_utc <= until + timedelta(days=1):
         raise ValueError("CA renewal requires a new pair and coordinated trust replacement")
 
