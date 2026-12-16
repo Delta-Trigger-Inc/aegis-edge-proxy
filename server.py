@@ -15,12 +15,13 @@ import struct
 import threading
 import time
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
-from bounded_stream import relay
+from bounded_stream import RelayMultiplexer, relay
 from proxy_runtime import (
     PROTOCOL_VERSION,
     _encode,
@@ -54,6 +55,7 @@ class Server:
         self.replays = {}
         self._replay_order = deque()
         self.workers = set()
+        self._mux: RelayMultiplexer | None = None
         self.rejected = 0
         self.completed = 0
         self.last_reload_ok = True
@@ -75,7 +77,7 @@ class Server:
             self.listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind((self.config.listen_host, self.config.listen_port))
-        self.listener.listen(self.config.maximum_connections)
+        self.listener.listen(min(max(self.config.maximum_connections, 128), 2048))
         self.listener.settimeout(0.5)
         self.write_health(force=True)
 
@@ -170,6 +172,9 @@ class Server:
                                 raw.shutdown(socket.SHUT_RDWR)
                     except OSError:
                         pass
+        mux = getattr(self, "_mux", None)
+        if mux is not None:
+            mux.wake()
 
     def change_state(self, state, *, from_reload=False):
         with self.lock:
@@ -278,6 +283,12 @@ class Server:
 
     def serve(self):
         self._install_signal_handlers()
+        mux = RelayMultiplexer(name="aegis-proxy-relay-mux")
+        self._mux = mux
+        pool_workers = min(max(32, self.config.maximum_connections // 4), 64)
+        handshake_pool = ThreadPoolExecutor(
+            max_workers=pool_workers, thread_name_prefix="aegis-proxy-hs"
+        )
         print(json.dumps({"event": "proxy_ready", "version": VERSION}), flush=True)
         try:
             while not self.stopping:
@@ -315,20 +326,23 @@ class Server:
                         "generation": self.generation,
                     }
                     self.sessions[token] = session
-                    worker = threading.Thread(
-                        target=self.handle,
-                        args=(token, session, raw, peer_ip, cfg),
-                        daemon=True,
-                    )
-                    self.workers.add(worker)
                     try:
-                        worker.start()
+                        fut = handshake_pool.submit(
+                            self._handle_session,
+                            token,
+                            session,
+                            raw,
+                            peer_ip,
+                            cfg,
+                            mux,
+                        )
                     except BaseException:
-                        self.workers.discard(worker)
                         self.sessions.pop(token, None)
                         session["sockets"] = []
                         raw.close()
                         raise
+                    self.workers.add(fut)
+                    fut.add_done_callback(self._drop_worker)
         finally:
             if "halted" in self._pending_signals:
                 self.change_state("halted")
@@ -338,12 +352,16 @@ class Server:
             deadline = time.monotonic() + self.config.drain_timeout
             while self.sessions and time.monotonic() < deadline:
                 self.write_health()
-                time.sleep(0.1)
+                time.sleep(0.05)
             self.change_state("halted")
-            join_deadline = time.monotonic() + 1
-            for w in tuple(self.workers):
-                w.join(timeout=max(0, join_deadline - time.monotonic()))
+            mux.close(timeout=2.0)
+            handshake_pool.shutdown(wait=True, cancel_futures=False)
+            self._mux = None
             self.write_health(force=True)
+
+    def _drop_worker(self, future) -> None:
+        with self.lock:
+            self.workers.discard(future)
 
     def frame(self, tls, deadline):
         def read(n):
@@ -488,12 +506,47 @@ class Server:
         tls.settimeout(cfg.header_timeout)
         _send_frame(tls, value)
 
-    def handle(self, token, session, raw, peer, cfg):
+    def _finalize_session(
+        self, token, session, raw, tls, remote, cfg, request_id, start, counts, terminal, admitted
+    ) -> None:
+        with self.lock:
+            self.sessions.pop(token, None)
+            session["sockets"] = []
+            if admitted:
+                self.completed += 1
+            else:
+                self.rejected += 1
+        for sock in (remote, tls, raw):
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        evidence = {
+            "schema": "aegis.egress_proxy.connection.v1",
+            "request_id": request_id,
+            "endpoint_id": cfg.endpoint_id,
+            "configuration_version": cfg.configuration_version,
+            "terminal": terminal,
+            "bytes_from_edge": counts[0],
+            "bytes_from_destination": counts[1],
+            "duration_ms": int((time.monotonic() - start) * 1000),
+        }
+        print(
+            json.dumps(
+                {"event": "proxy_evidence", **_signed(evidence, cfg.signing_key)},
+                sort_keys=True,
+            ),
+            flush=True,
+        )
+
+    def _handle_session(self, token, session, raw, peer, cfg, mux: RelayMultiplexer | None):
         tls = remote = None
         request_id = "unknown"
         terminal = "tls_rejected"
         counts = [0, 0]
         admitted = False
+        handed_off = False
         start = time.monotonic()
         try:
             # One absolute deadline covers TLS handshake plus complete framed header.
@@ -543,11 +596,38 @@ class Server:
                 return
             self.response(tls, cfg, request_id, request, "accepted", "connection_admitted")
             admitted = True
+            remaining_session = max(0.001, cfg.session_timeout - (time.monotonic() - start))
+            if mux is not None:
+                # Hand off the established TLS<->TCP tunnel to the single epoll
+                # multiplexer thread and free this handshake worker immediately.
+                handed_off = True
+                mux.submit(
+                    tls,
+                    remote,
+                    idle_timeout=cfg.idle_timeout,
+                    session_timeout=remaining_session,
+                    byte_limit=cfg.maximum_session_bytes,
+                    stopped=lambda: session["closed"],
+                    on_done=lambda final_counts, final_term: self._finalize_session(
+                        token,
+                        session,
+                        raw,
+                        tls,
+                        remote,
+                        cfg,
+                        request_id,
+                        start,
+                        final_counts,
+                        final_term,
+                        True,
+                    ),
+                )
+                return
             counts, terminal = relay(
                 tls,
                 remote,
                 idle_timeout=cfg.idle_timeout,
-                session_timeout=max(0.001, cfg.session_timeout - (time.monotonic() - start)),
+                session_timeout=remaining_session,
                 byte_limit=cfg.maximum_session_bytes,
                 stopped=lambda: session["closed"],
             )
@@ -562,35 +642,24 @@ class Server:
         except OSError:
             terminal = "connection_closed"
         finally:
-            with self.lock:
-                self.sessions.pop(token, None)
-                session["sockets"] = []
-                if admitted:
-                    self.completed += 1
-                else:
-                    self.rejected += 1
-            for sock in (remote, tls, raw):
-                if sock is not None:
-                    try:
-                        sock.close()
-                    except OSError:
-                        pass
+            if not handed_off:
+                self._finalize_session(
+                    token,
+                    session,
+                    raw,
+                    tls,
+                    remote,
+                    cfg,
+                    request_id,
+                    start,
+                    counts,
+                    terminal,
+                    admitted,
+                )
+
+    def handle(self, token, session, raw, peer, cfg):
+        try:
+            self._handle_session(token, session, raw, peer, cfg, None)
+        finally:
             with self.lock:
                 self.workers.discard(threading.current_thread())
-            evidence = {
-                "schema": "aegis.egress_proxy.connection.v1",
-                "request_id": request_id,
-                "endpoint_id": cfg.endpoint_id,
-                "configuration_version": cfg.configuration_version,
-                "terminal": terminal,
-                "bytes_from_edge": counts[0],
-                "bytes_from_destination": counts[1],
-                "duration_ms": int((time.monotonic() - start) * 1000),
-            }
-            print(
-                json.dumps(
-                    {"event": "proxy_evidence", **_signed(evidence, cfg.signing_key)},
-                    sort_keys=True,
-                ),
-                flush=True,
-            )

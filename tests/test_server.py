@@ -690,3 +690,24 @@ def test_reload_drains_authorized_sessions_and_closes_revoked_sessions(pair):
         assert active_session["closed"] is True
     finally:
         srv.listener.close()
+
+
+def test_high_concurrency_limits_accept_2048_and_reject_2049(pair):
+    _, p, cfg = pair
+    cfg["maximum_connections"] = 2048
+    cfg["maximum_new_connections_per_second"] = 2048
+    p.write_text(json.dumps(cfg))
+    loaded = load(p, allow_test=True)
+    assert loaded.maximum_connections == 2048
+    assert loaded.maximum_new_connections_per_second == 2048
+
+    cfg["maximum_connections"] = 2049
+    p.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="invalid_integer_limit"):
+        load(p, allow_test=True)
+
+    cfg["maximum_connections"] = 2048
+    cfg["maximum_new_connections_per_second"] = 2049
+    p.write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="invalid_integer_limit"):
+        load(p, allow_test=True)

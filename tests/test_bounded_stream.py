@@ -205,3 +205,164 @@ def test_relay_uses_default_selector_not_select_select(tls_contexts, monkeypatch
     assert selector_used["count"] == 1
     assert reason == "stream_closed"
     assert counts == [4, 4]
+
+
+def test_relay_multiplexer_handles_100_concurrent_tls_streams_on_one_thread(tls_contexts):
+    from bounded_stream import RelayMultiplexer
+
+    server_ctx, client_ctx = tls_contexts
+    mux = RelayMultiplexer(name="test-mux-100")
+    n_streams = 100
+    results: list[tuple[list[int], str] | None] = [None] * n_streams
+    done_events = [threading.Event() for _ in range(n_streams)]
+    threads_before = threading.active_count()
+
+    pairs = []
+    try:
+        for idx in range(n_streams):
+            tls_srv, tls_cli = _tls_pair(server_ctx, client_ctx)
+            remote_relay, remote_peer = _tcp_pair()
+            pairs.append((idx, tls_srv, tls_cli, remote_relay, remote_peer))
+
+            def make_cb(slot: int, s_tls, s_rem):
+                def _cb(counts, reason):
+                    results[slot] = (counts, reason)
+                    try:
+                        s_tls.close()
+                    except OSError:
+                        pass
+                    try:
+                        s_rem.close()
+                    except OSError:
+                        pass
+                    done_events[slot].set()
+
+                return _cb
+
+            mux.submit(
+                tls_srv,
+                remote_relay,
+                idle_timeout=10,
+                session_timeout=20,
+                byte_limit=1024 * 1024,
+                stopped=lambda: False,
+                on_done=make_cb(idx, tls_srv, remote_relay),
+            )
+
+        # Wait briefly so all 100 streams are registered simultaneously on the single mux thread.
+        time.sleep(0.05)
+        assert mux.active_count() == n_streams
+        assert threading.active_count() <= threads_before + 2
+
+        # Exchange bidirectional SMTP-sized payloads across all 100 concurrent TLS streams.
+        def drive_stream(idx, _tls_srv, tls_cli, _rem_relay, remote_peer):
+            payload = f"MAIL-{idx:04d}-".encode() + (b"X" * 2048)
+            reply = f"250 2.0.0 Ok {idx:04d}\r\n".encode()
+            try:
+                tls_cli.settimeout(10)
+                remote_peer.settimeout(10)
+                remote_peer.sendall(b"220 mx.test ESMTP\r\n")
+                assert tls_cli.recv(64) == b"220 mx.test ESMTP\r\n"
+                tls_cli.sendall(payload)
+                got = bytearray()
+                while len(got) < len(payload):
+                    chunk = remote_peer.recv(4096)
+                    assert chunk
+                    got.extend(chunk)
+                assert bytes(got) == payload
+                remote_peer.sendall(reply)
+                # Plain-TCP peer half-closes write side while TLS client drains reply.
+                remote_peer.shutdown(socket.SHUT_WR)
+                got_reply = bytearray()
+                while len(got_reply) < len(reply):
+                    chunk = tls_cli.recv(4096)
+                    assert chunk
+                    got_reply.extend(chunk)
+                assert bytes(got_reply) == reply
+            finally:
+                tls_cli.close()
+                remote_peer.close()
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=20) as client_pool:
+            futs = [client_pool.submit(drive_stream, *item) for item in pairs]
+            for fut in futs:
+                fut.result(timeout=15)
+
+        for idx, ev in enumerate(done_events):
+            assert ev.wait(timeout=10), f"stream {idx} did not finish"
+            counts, reason = results[idx]
+            assert reason == "stream_closed"
+            assert counts[0] == len(f"MAIL-{idx:04d}-".encode()) + 2048
+            assert counts[1] == len(b"220 mx.test ESMTP\r\n") + len(
+                f"250 2.0.0 Ok {idx:04d}\r\n".encode()
+            )
+        assert mux.active_count() == 0
+    finally:
+        mux.close(timeout=5)
+        for _, tls_srv, tls_cli, rem_relay, rem_peer in pairs:
+            for s in (tls_srv, tls_cli, rem_relay, rem_peer):
+                try:
+                    s.close()
+                except OSError:
+                    pass
+
+
+def test_relay_multiplexer_administrative_close_and_byte_limit(tls_contexts):
+    from bounded_stream import RelayMultiplexer
+
+    server_ctx, client_ctx = tls_contexts
+    mux = RelayMultiplexer(name="test-mux-limits")
+    try:
+        # 1. Byte limit enforcement
+        tls_srv, tls_cli = _tls_pair(server_ctx, client_ctx)
+        rem_relay, rem_peer = _tcp_pair()
+        done1 = threading.Event()
+        res1: list[tuple[list[int], str]] = []
+        mux.submit(
+            tls_srv,
+            rem_relay,
+            idle_timeout=5,
+            session_timeout=10,
+            byte_limit=100,
+            stopped=lambda: False,
+            on_done=lambda c, r: (res1.append((c, r)), done1.set()),
+        )
+        try:
+            tls_cli.sendall(b"A" * 256)
+            assert done1.wait(timeout=5)
+            assert res1[0][1] == "byte_limit"
+        finally:
+            for s in (tls_srv, tls_cli, rem_relay, rem_peer):
+                s.close()
+
+        # 2. Immediate administrative_close wakeup (<250ms)
+        tls_srv2, tls_cli2 = _tls_pair(server_ctx, client_ctx)
+        rem_relay2, rem_peer2 = _tcp_pair()
+        flag = {"closed": False}
+        done2 = threading.Event()
+        res2: list[tuple[list[int], str]] = []
+        mux.submit(
+            tls_srv2,
+            rem_relay2,
+            idle_timeout=30,
+            session_timeout=60,
+            byte_limit=1024 * 1024,
+            stopped=lambda: flag["closed"],
+            on_done=lambda c, r: (res2.append((c, r)), done2.set()),
+        )
+        try:
+            time.sleep(0.02)
+            t0 = time.monotonic()
+            flag["closed"] = True
+            mux.wake()
+            assert done2.wait(timeout=2)
+            elapsed = time.monotonic() - t0
+            assert res2[0][1] == "administrative_close"
+            assert elapsed < 0.5
+        finally:
+            for s in (tls_srv2, tls_cli2, rem_relay2, rem_peer2):
+                s.close()
+    finally:
+        mux.close(timeout=5)

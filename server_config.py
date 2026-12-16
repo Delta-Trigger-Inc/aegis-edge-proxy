@@ -126,9 +126,9 @@ def load(path, *, allow_test=False):
     ):
         raise ValueError("transition_address_forbidden")
     integer(v["listen_port"], 1024, 65535)
-    integer(v["maximum_connections"], 1, 256)
+    integer(v["maximum_connections"], 1, 2048)
     integer(v["maximum_session_bytes"], 1024, 1024 * 1024 * 1024)
-    integer(v["maximum_new_connections_per_second"], 1, 256)
+    integer(v["maximum_new_connections_per_second"], 1, 2048)
     for k, bound in [
         ("connect_timeout", 30),
         ("header_timeout", 30),
