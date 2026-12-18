@@ -144,3 +144,22 @@ Preserve existing mailbox MX unless explicitly migrating it. See
 Finally create an explicitly authorized test audience, approve its ordinary Cloud
 campaign, and verify delivery and receiving evidence through the actual chain.
 A connection-only probe or this software release cannot certify all those settings.
+
+## One-step zero-knowledge auto-adoption
+
+To provision and adopt a new Ubuntu/Debian proxy server directly from a Cloud
+Configuration onboarding token (`Configuration -> Sending pools -> Add sending servers`):
+
+```sh
+sudo ./scripts/install-proxy.sh \
+  --edge-url "https://edge.yourdomain.com" \
+  --token "aegis_adopt_..." \
+  --domain "yourdomain.com"
+```
+
+The installer builds the local immutable proxy, inbound bounce receiver, and
+public web images, generates the proxy TLS and Ed25519 signing keys locally on
+the proxy host, enrolls over HTTPS, configures firewall rules so port `5443`
+accepts only your Edge host, starts all three services, signals readiness, and
+prints the DNS records (`A`, `PTR`, `SPF`, `DKIM`, `DMARC`, `MX`) required for
+automatic Edge verification and Stage 1 warmup pool enrollment.

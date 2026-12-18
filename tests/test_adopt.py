@@ -1,0 +1,168 @@
+import json
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+from scripts.adopt import adopt, notify_ready, render_dns_table
+
+
+def _sign_csr_as_fake_edge(url: str, body: dict, *, headers: dict, ca_cert=None) -> dict:
+    assert url == "https://edge.example.test/edge/v1/proxy/adopt"
+    assert headers["X-Aegis-Adoption-Token"] == "aegis_adopt_test_token_1234"
+    csr = x509.load_pem_x509_csr(body["server_csr_pem"].encode("utf-8"))
+    now = datetime.now(UTC)
+
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "adopt-ca")])
+    ca = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=90))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .sign(ca_key, hashes.SHA256())
+    )
+    server = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "mail.sender.test")]))
+        .issuer_name(ca_name)
+        .public_key(csr.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=90))
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    edge_sig = ed25519.Ed25519PrivateKey.generate()
+    return {
+        "adoption_id": "adopt_99",
+        "endpoint_id": "mta_99",
+        "proxy_id": "proxy_99",
+        "edge_id": "edge-1",
+        "tenant_id": "tenant-1",
+        "edge_public_ip": "198.51.100.10",
+        "edge_origin": None,
+        "cloud_origin": "https://aegis-cloud.c13.io",
+        "sending_domain": body["sending_domain"],
+        "ehlo_hostname": "mail.sender.test",
+        "public_host": "mail.sender.test",
+        "source_ip": body["source_ip"],
+        "proxy_port": body["proxy_port"],
+        "proxy_bundle": {
+            "ca_pem": ca.public_bytes(serialization.Encoding.PEM).decode("utf-8"),
+            "server_pem": server.public_bytes(serialization.Encoding.PEM).decode("utf-8"),
+            "edge_signing_public_pem": edge_sig.public_key()
+            .public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+            .decode("utf-8"),
+            "config_json": {"listen_port": 5443, "edge_id": "edge-1"},
+        },
+        "inbound_config": {
+            "domain": body["sending_domain"],
+            "hostname": "mail.sender.test",
+            "listen_address": body["source_ip"],
+            "control_url": "https://edge.example.test/public/inbound-routing/mta_99",
+            "control_token": "inbound-tok",
+        },
+        "public_web": {
+            "public_host": "mail.sender.test",
+            "edge_origin": None,
+            "cloud_origin": "https://aegis-cloud.c13.io",
+            "tenant_id": "tenant-1",
+        },
+        "renewal_ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey renewal",
+        "dns_records": [
+            {"type": "A", "host": "mail.sender.test", "value": body["source_ip"]},
+            {"type": "MX", "host": "mail.sender.test", "priority": 10, "value": "mail.sender.test"},
+        ],
+    }
+
+
+def test_adopt_generates_local_keys_and_writes_full_stack_config(tmp_path):
+    state = adopt(
+        edge_url="https://edge.example.test",
+        token="aegis_adopt_test_token_1234",
+        domain="sender.test",
+        source_ip="203.0.113.55",
+        output_dir=tmp_path,
+        bundle_uid=None,
+        bundle_gid=None,
+        post_fn=_sign_csr_as_fake_edge,
+    )
+    assert state["adoption_id"] == "adopt_99"
+    assert "token" not in (tmp_path / "state.json").read_text()
+
+    server_key = serialization.load_pem_private_key(
+        (tmp_path / "bundle/server.key").read_bytes(), password=None
+    )
+    server_cert = x509.load_pem_x509_certificate((tmp_path / "bundle/server.pem").read_bytes())
+    assert (
+        server_key.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+        == server_cert.public_key().public_bytes(
+            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+        )
+    )
+    assert (tmp_path / "bundle/proxy-signing.key").exists()
+    assert json.loads((tmp_path / "inbound/config.json").read_text())["domain"] == "sender.test"
+    assert "mail.sender.test" in (tmp_path / "public-web/Caddyfile").read_text()
+    assert "Required DNS records:" in render_dns_table(state["dns_records"])
+
+    calls = []
+    ready = notify_ready(
+        state_path=tmp_path / "state.json",
+        token="aegis_adopt_test_token_1234",
+        post_fn=lambda url, payload, **kw: (
+            calls.append((url, kw["headers"])) or {"stage": "verifying"}
+        ),
+    )
+    assert ready["stage"] == "verifying"
+    assert calls == [
+        (
+            "https://edge.example.test/edge/v1/proxy/adopt/adopt_99/ready",
+            {"X-Aegis-Adoption-Token": "aegis_adopt_test_token_1234"},
+        )
+    ]
+
+
+def test_adopt_rejects_non_https_and_mismatched_cert(tmp_path):
+    with pytest.raises(ValueError, match="https"):
+        adopt(
+            edge_url="http://edge.example.test",
+            token="tok",
+            domain="sender.test",
+            source_ip="203.0.113.55",
+            output_dir=tmp_path,
+            post_fn=_sign_csr_as_fake_edge,
+        )
+
+    def _wrong_cert(url: str, body: dict, **kw) -> dict:
+        _sign_csr_as_fake_edge(url, body, **kw)
+        other_csr, _ = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "wrong")]))
+            .sign(ec.generate_private_key(ec.SECP256R1()), hashes.SHA256())
+            .public_bytes(serialization.Encoding.PEM)
+            .decode("utf-8"),
+            "",
+        )
+        return _sign_csr_as_fake_edge(url, {**body, "server_csr_pem": other_csr}, **kw)
+
+    with pytest.raises(ValueError, match="public key does not match"):
+        adopt(
+            edge_url="https://edge.example.test",
+            token="aegis_adopt_test_token_1234",
+            domain="sender.test",
+            source_ip="203.0.113.55",
+            output_dir=tmp_path,
+            post_fn=_wrong_cert,
+        )

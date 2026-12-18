@@ -7,6 +7,8 @@ COPY --from=dependencies /opt/site-packages /opt/site-packages
 COPY proxy.py proxy_runtime.py server.py server_config.py bounded_stream.py probe.py SOURCE.json VERSION ./
 COPY scripts/create_pair.py /app/create_pair.py
 COPY scripts/renew_pair.py /app/renew_pair.py
+COPY scripts/adopt.py /app/adopt.py
+COPY public_web/configure.py /app/public_web_configure.py
 USER 10001:10001
 ENV PYTHONPATH=/opt/site-packages:/app PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 ARG SOURCE_REVISION=unknown
