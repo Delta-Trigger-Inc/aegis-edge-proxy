@@ -6,6 +6,30 @@ and TEST-RESULTS.json cover the older timestamp protocol.
 See [installation](INSTALL.md), [operations](OPERATIONS.md) and the separately
 packaged [inbound receiver](inbound/README.md).
 
+## Quick start: add a sending server (auto-adoption)
+
+1. In AEGIS Cloud open **Configuration → Sending pools → Add sending servers**, choose the
+   target pool and Stage 1 warmup settings, then **Generate adoption token**. Cloud stores only
+   the token's SHA-256; copy the plaintext token when it is shown.
+2. On a fresh Ubuntu/Debian VPS with a public IPv4 address:
+
+   ```sh
+   git clone https://github.com/Delta-Trigger-Inc/aegis-edge-proxy.git
+   cd aegis-edge-proxy
+   sudo ./scripts/install-proxy.sh \
+     --edge-url "https://edge.yourdomain.com" \
+     --token "aegis_adopt_..." \
+     --domain "yourdomain.com"
+   ```
+
+   Omit any flag to be prompted. The installer generates keys locally, enrolls over HTTPS, starts
+   the outbound proxy, inbound bounce receiver and branded HTTPS companion, and opens only
+   `22` (kept), `25`, `443`, and `5443` restricted to your Edge host.
+3. Publish the printed DNS records (A, PTR, SPF, DKIM, DMARC, MX). Edge verifies mTLS, DNS,
+   HTTPS and bounce return, starts Stage 1 warmup and adds the server to the pool automatically.
+
+Details and options: [INSTALL.md](INSTALL.md#one-step-zero-knowledge-auto-adoption).
+
 ## Upgrade order and authentication
 
 Deploy the compatible Cloud reader, Edge application, Postfix connector and Edge
