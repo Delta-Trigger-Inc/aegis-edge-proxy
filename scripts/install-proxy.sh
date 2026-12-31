@@ -98,9 +98,10 @@ install_packages_if_needed() {
 if [[ "${SKIP_DOCKER}" != "1" ]]; then
   install_packages_if_needed
   echo "[1/5] Building immutable local proxy, inbound, and public-web images..."
-  docker build -t aegis-edge-proxy:adopt "${REPO_DIR}" >/dev/null
-  docker build -t aegis-edge-inbound:adopt "${REPO_DIR}/inbound" >/dev/null
-  docker build -t aegis-edge-public-web:adopt "${REPO_DIR}/public_web" >/dev/null
+  BUILD_REV="$(git -C "${REPO_DIR}" rev-parse HEAD 2>/dev/null || echo adopt)"
+  docker build --build-arg SOURCE_REVISION="${BUILD_REV}" -t aegis-edge-proxy:adopt "${REPO_DIR}" >/dev/null
+  docker build --build-arg AEGIS_INBOUND_REVISION="${BUILD_REV}" -f "${REPO_DIR}/inbound/Dockerfile" -t aegis-edge-inbound:adopt "${REPO_DIR}" >/dev/null
+  docker build --build-arg SOURCE_REVISION="${BUILD_REV}" -f "${REPO_DIR}/public_web/Dockerfile" -t aegis-edge-public-web:adopt "${REPO_DIR}" >/dev/null
 
   PROXY_IMAGE="$(docker image inspect -f '{{.Id}}' aegis-edge-proxy:adopt)"
   INBOUND_IMAGE="$(docker image inspect -f '{{.Id}}' aegis-edge-inbound:adopt)"
@@ -132,19 +133,32 @@ else
 fi
 
 STATE_FILE="${INSTALL_DIR}/state.json"
+ENDPOINT_ID="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["endpoint_id"])' "${STATE_FILE}")"
 EDGE_PUBLIC_IP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["edge_public_ip"])' "${STATE_FILE}")"
 PROXY_SOURCE_IP="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["source_ip"])' "${STATE_FILE}")"
 RENEWAL_SSH_PUB="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("renewal_ssh_public_key") or "")' "${STATE_FILE}")"
 
+PROXY_LIVE_DIR="${INSTALL_DIR}/${ENDPOINT_ID}/proxy"
+mkdir -p "${PROXY_LIVE_DIR}"
+cp -a "${INSTALL_DIR}/bundle/." "${PROXY_LIVE_DIR}/"
+if [[ "$(id -u)" -eq 0 ]]; then
+  chown 0:10001 "${PROXY_LIVE_DIR}"
+fi
+chmod 750 "${PROXY_LIVE_DIR}"
+
 if [[ -n "${RENEWAL_SSH_PUB}" ]]; then
-  echo "[3/5] Installing Edge SMTP certificate renewal SSH public key..."
+  echo "[3/5] Installing Edge SMTP certificate renewal agent and SSH public key..."
+  install -d -m 755 -o root -g root /usr/local/libexec/aegis-proxy
+  install -m 755 -o root -g root "${REPO_DIR}/scripts/renewal_agent.py" /usr/local/libexec/aegis-proxy/renewal_agent.py
   mkdir -p /root/.ssh
   chmod 700 /root/.ssh
   touch /root/.ssh/authorized_keys
   chmod 600 /root/.ssh/authorized_keys
-  if ! grep -Fq "${RENEWAL_SSH_PUB}" /root/.ssh/authorized_keys; then
-    printf 'no-port-forwarding,no-agent-forwarding,no-X11-forwarding,no-pty %s\n' "${RENEWAL_SSH_PUB}" >> /root/.ssh/authorized_keys
-  fi
+  tmp_ak="$(mktemp /root/.ssh/.authorized_keys.XXXXXX)"
+  grep -Fv "${RENEWAL_SSH_PUB}" /root/.ssh/authorized_keys > "${tmp_ak}" || true
+  printf 'from="%s/32",command="/usr/bin/python3 /usr/local/libexec/aegis-proxy/renewal_agent.py --endpoint %s",restrict %s\n' "${EDGE_PUBLIC_IP}" "${ENDPOINT_ID}" "${RENEWAL_SSH_PUB}" >> "${tmp_ak}"
+  chmod 600 "${tmp_ak}"
+  mv "${tmp_ak}" /root/.ssh/authorized_keys
 else
   echo "[3/5] No Edge renewal SSH public key supplied (configure later if enabling automated renewal)."
 fi
@@ -163,8 +177,9 @@ fi
 if [[ "${SKIP_DOCKER}" != "1" ]]; then
   echo "[5/5] Starting outbound proxy, inbound bounce receiver, and public web companion..."
   cat > "${INSTALL_DIR}/.env" <<EOF
+AEGIS_PROXY_CONTAINER=aegis-${ENDPOINT_ID}
 AEGIS_PROXY_IMAGE=${PROXY_IMAGE}
-AEGIS_PROXY_BUNDLE=${INSTALL_DIR}/bundle
+AEGIS_PROXY_BUNDLE=${PROXY_LIVE_DIR}
 AEGIS_INBOUND_IMAGE=${INBOUND_IMAGE}
 AEGIS_INBOUND_CONFIG=${INSTALL_DIR}/inbound/config.json
 AEGIS_PUBLIC_IMAGE=${PUBLIC_IMAGE}

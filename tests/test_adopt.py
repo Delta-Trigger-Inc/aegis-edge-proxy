@@ -166,3 +166,118 @@ def test_adopt_rejects_non_https_and_mismatched_cert(tmp_path):
             output_dir=tmp_path,
             post_fn=_wrong_cert,
         )
+
+
+def test_renew_pair_handles_csr_adopted_bundle_without_proxy_private_keys(tmp_path):
+    from scripts.renew_pair import renew, validate_bundle
+
+    now = datetime.now(UTC)
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "csr-adopt-ca")])
+    ca = (
+        x509.CertificateBuilder()
+        .subject_name(ca_name)
+        .issuer_name(ca_name)
+        .public_key(ca_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=3650))
+        .add_extension(x509.BasicConstraints(ca=True, path_length=0), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(ca_key, hashes.SHA256())
+    )
+    client_key = ec.generate_private_key(ec.SECP256R1())
+    client_cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "edge-1")]))
+        .issuer_name(ca_name)
+        .public_key(client_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=180))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.CLIENT_AUTH]), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+    remote_server_key = ec.generate_private_key(ec.SECP256R1())
+    server_cert = (
+        x509.CertificateBuilder()
+        .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "egress.sender.test")]))
+        .issuer_name(ca_name)
+        .public_key(remote_server_key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - timedelta(minutes=5))
+        .not_valid_after(now + timedelta(days=180))
+        .add_extension(x509.BasicConstraints(ca=False, path_length=None), critical=True)
+        .add_extension(x509.ExtendedKeyUsage([ExtendedKeyUsageOID.SERVER_AUTH]), critical=False)
+        .sign(ca_key, hashes.SHA256())
+    )
+
+    initial = tmp_path / "initial"
+    for d in ("ca", "edge", "proxy"):
+        (initial / d).mkdir(parents=True)
+    ca_pem = ca.public_bytes(serialization.Encoding.PEM)
+    (initial / "ca/ca.pem").write_bytes(ca_pem)
+    (initial / "ca/ca.key").write_bytes(
+        ca_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    (initial / "edge/ca.pem").write_bytes(ca_pem)
+    (initial / "edge/client.pem").write_bytes(client_cert.public_bytes(serialization.Encoding.PEM))
+    (initial / "edge/client.key").write_bytes(
+        client_key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    (initial / "edge/edge-signing.key").write_text("edge-sig\n")
+    (initial / "edge/proxy-signing-public.pem").write_text("proxy-pub\n")
+    (initial / "edge/security-profile.json").write_text("{}\n")
+    # Zero-knowledge CSR-adopted proxy dir intentionally lacks server.key and proxy-signing.key.
+    (initial / "proxy/ca.pem").write_bytes(ca_pem)
+    (initial / "proxy/server.pem").write_bytes(server_cert.public_bytes(serialization.Encoding.PEM))
+    (initial / "proxy/edge-signing-public.pem").write_text("edge-pub\n")
+    old_pin = client_cert.fingerprint(hashes.SHA256()).hex()
+    (initial / "proxy/config.json").write_text(
+        json.dumps(
+            {
+                "authorized_clients": [
+                    {
+                        "certificate_sha256": old_pin,
+                        "signing_public_key": "/run/aegis-proxy/edge-signing-public.pem",
+                    }
+                ]
+            }
+        )
+    )
+    (initial / "metadata.json").write_text(json.dumps({"certificate_expires": now.isoformat()}))
+
+    assert validate_bundle(initial) > now
+    gen = tmp_path / "generation-0123456789abcdef01234567"
+    renew(initial, gen)
+    assert (gen / "proxy/server.key").exists()
+    assert (gen / "proxy/server.pem").exists()
+    assert (gen / "edge/client.key").exists()
+    assert (gen / "edge/client.pem").exists()
+    assert not (gen / "proxy/proxy-signing.key").exists()
+    assert not (gen / "transition-proxy/proxy-signing.key").exists()
+    transition_cfg = json.loads((gen / "transition-proxy/config.json").read_text())
+    assert len(transition_cfg["authorized_clients"]) == 2
+    assert validate_bundle(gen) > now

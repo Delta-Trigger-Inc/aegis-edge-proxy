@@ -5,6 +5,8 @@ this proxy's leaf pair and client pins; all other policy/trust/signing files sta
 unchanged. Install outside application mounts and authorize a dedicated SSH key.
 """
 
+from __future__ import annotations
+
 import argparse
 import base64
 import hashlib

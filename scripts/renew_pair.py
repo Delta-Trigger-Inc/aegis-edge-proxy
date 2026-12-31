@@ -34,15 +34,15 @@ def validate_bundle(source):
             raise ValueError("Paired CA trust differs")
         cert = x509.load_pem_x509_certificate((source / side / f"{stem}.pem").read_bytes())
         cert.verify_directly_issued_by(ca)
-        key = serialization.load_pem_private_key(
-            (source / side / f"{stem}.key").read_bytes(), password=None
-        )
-        if cert.public_key().public_bytes(
-            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-        ) != key.public_key().public_bytes(
-            serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
-        ):
-            raise ValueError("Leaf private key mismatch")
+        key_path = source / side / f"{stem}.key"
+        if side == "edge" or key_path.exists():
+            key = serialization.load_pem_private_key(key_path.read_bytes(), password=None)
+            if cert.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+            ) != key.public_key().public_bytes(
+                serialization.Encoding.DER, serialization.PublicFormat.SubjectPublicKeyInfo
+            ):
+                raise ValueError("Leaf private key mismatch")
         if cert.extensions.get_extension_for_class(x509.BasicConstraints).value.ca or set(
             cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
         ) != {purpose}:
@@ -101,7 +101,14 @@ def renew(source, output):
     for side, names in files.items():
         (output / side).mkdir(mode=0o700)
         for name in names:
-            (output / side / name).write_bytes((source / side / name).read_bytes())
+            src_path = source / side / name
+            if (
+                side == "proxy"
+                and name in {"server.key", "proxy-signing.key"}
+                and not src_path.exists()
+            ):
+                continue
+            (output / side / name).write_bytes(src_path.read_bytes())
     for side, stem in (("edge", "client"), ("proxy", "server")):
         prior = x509.load_pem_x509_certificate((source / side / (stem + ".pem")).read_bytes())
         new_key = ec.generate_private_key(ec.SECP256R1())
@@ -138,7 +145,9 @@ def renew(source, output):
     transition = output / "transition-proxy"
     transition.mkdir(mode=0o700)
     for name in files["proxy"]:
-        (transition / name).write_bytes((output / "proxy" / name).read_bytes())
+        out_path = output / "proxy" / name
+        if out_path.exists():
+            (transition / name).write_bytes(out_path.read_bytes())
     config["authorized_clients"].append(
         {
             "certificate_sha256": old_digest,

@@ -86,6 +86,22 @@ def detect_source_ip() -> str:
     raise ValueError("Could not auto-detect a globally routable IPv4 source IP; pass --source-ip")
 
 
+def _detect_ssh_host_public_key() -> str | None:
+    """Return this host's ed25519/ecdsa SSH public key line for known_hosts pinning."""
+    for candidate in (
+        Path("/etc/ssh/ssh_host_ed25519_key.pub"),
+        Path("/etc/ssh/ssh_host_ecdsa_key.pub"),
+    ):
+        try:
+            text = candidate.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        parts = text.split()
+        if len(parts) >= 2 and parts[0] in {"ssh-ed25519", "ecdsa-sha2-nistp256"}:
+            return f"{parts[0]} {parts[1]}"
+    return None
+
+
 def _build_ssl_context(ca_cert: Path | None) -> ssl.SSLContext:
     if ca_cert is not None:
         return ssl.create_default_context(cafile=str(ca_cert))
@@ -246,6 +262,9 @@ def adopt(
         request_body["ehlo_hostname"] = ehlo.strip().rstrip(".").lower()
     if public_host:
         request_body["public_host"] = public_host.strip().rstrip(".").lower()
+    ssh_host_pub = _detect_ssh_host_public_key()
+    if ssh_host_pub:
+        request_body["ssh_host_public_key"] = ssh_host_pub
 
     poster = post_fn or _http_post_json
     response = poster(

@@ -1,5 +1,6 @@
 services:
   proxy:
+    container_name: ${AEGIS_PROXY_CONTAINER:-aegis-proxy}
     image: ${AEGIS_PROXY_IMAGE:?Set the verified immutable image digest}
     pull_policy: never
     network_mode: host
