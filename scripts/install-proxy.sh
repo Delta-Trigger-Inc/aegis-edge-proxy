@@ -141,10 +141,11 @@ RENEWAL_SSH_PUB="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]
 PROXY_LIVE_DIR="${INSTALL_DIR}/${ENDPOINT_ID}/proxy"
 mkdir -p "${PROXY_LIVE_DIR}"
 cp -a "${INSTALL_DIR}/bundle/." "${PROXY_LIVE_DIR}/"
+chmod 700 "${PROXY_LIVE_DIR}"
+chmod 600 "${PROXY_LIVE_DIR}"/*
 if [[ "$(id -u)" -eq 0 ]]; then
-  chown 0:10001 "${PROXY_LIVE_DIR}"
+  chown -R 10001:10001 "${PROXY_LIVE_DIR}"
 fi
-chmod 750 "${PROXY_LIVE_DIR}"
 
 if [[ -n "${RENEWAL_SSH_PUB}" ]]; then
   echo "[3/5] Installing Edge SMTP certificate renewal agent and SSH public key..."

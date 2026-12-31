@@ -287,7 +287,7 @@ def adopt(
     for directory in (out, bundle_dir, inbound_dir, public_dir):
         directory.mkdir(parents=True, exist_ok=True)
     os.chmod(out, 0o750)
-    os.chmod(bundle_dir, 0o750)
+    os.chmod(bundle_dir, 0o700)
     if uid is not None and gid is not None:
         os.chown(bundle_dir, uid, gid)
 
@@ -308,20 +308,20 @@ def adopt(
         else str(proxy_config)
     )
 
-    _write_file(bundle_dir / "ca.pem", str(proxy_bundle["ca_pem"]), mode=0o444, uid=uid, gid=gid)
+    _write_file(bundle_dir / "ca.pem", str(proxy_bundle["ca_pem"]), mode=0o600, uid=uid, gid=gid)
     _write_file(
-        bundle_dir / "server.pem", str(proxy_bundle["server_pem"]), mode=0o444, uid=uid, gid=gid
+        bundle_dir / "server.pem", str(proxy_bundle["server_pem"]), mode=0o600, uid=uid, gid=gid
     )
-    _write_file(bundle_dir / "server.key", server_key_pem, mode=0o400, uid=uid, gid=gid)
+    _write_file(bundle_dir / "server.key", server_key_pem, mode=0o600, uid=uid, gid=gid)
     _write_file(
         bundle_dir / "edge-signing-public.pem",
         str(proxy_bundle["edge_signing_public_pem"]),
-        mode=0o444,
+        mode=0o600,
         uid=uid,
         gid=gid,
     )
-    _write_file(bundle_dir / "proxy-signing.key", signing_key_pem, mode=0o400, uid=uid, gid=gid)
-    _write_file(bundle_dir / "config.json", config_text, mode=0o444, uid=uid, gid=gid)
+    _write_file(bundle_dir / "proxy-signing.key", signing_key_pem, mode=0o600, uid=uid, gid=gid)
+    _write_file(bundle_dir / "config.json", config_text, mode=0o600, uid=uid, gid=gid)
 
     inbound_config = json.dumps(response["inbound_config"], indent=2, sort_keys=True) + "\n"
     _write_file(inbound_dir / "config.json", inbound_config, mode=0o644)
