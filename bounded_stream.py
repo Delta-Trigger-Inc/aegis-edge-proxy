@@ -11,6 +11,126 @@ from collections import deque
 from collections.abc import Callable
 
 BUFFER = 65536
+_RING_MIN = 4096
+_EVENT_READ = selectors.EVENT_READ
+_EVENT_WRITE = selectors.EVENT_WRITE
+
+
+class _Ring:
+    """Bounded byte ring avoiding per-write head compaction copies.
+
+    Capacity starts small and doubles up to BUFFER only as queued bytes
+    require it, so idle/trickle sessions keep a small footprint while busy
+    bursts reuse one buffer without memmoving the queue head on partial sends.
+    """
+
+    __slots__ = ("_buf", "_view", "end", "size", "start")
+
+    def __init__(self, capacity: int = BUFFER) -> None:
+        self._buf: bytearray | None = None
+        self._view: memoryview | None = None
+        self.start = 0
+        self.end = 0
+        self.size = 0
+
+    def __len__(self) -> int:
+        return self.size
+
+    def __bool__(self) -> bool:
+        return self.size > 0
+
+    def readable(self) -> memoryview | None:
+        if self.size == 0:
+            return None
+        view = self._view
+        assert view is not None
+        cap = len(view)
+        if self.end > self.start:
+            return view[self.start : self.end]
+        return view[self.start : cap]
+
+    def _grow(self) -> None:
+        old = self._view
+        assert old is not None
+        old_cap = len(old)
+        new_cap = old_cap * 2
+        if new_cap > BUFFER:
+            new_cap = BUFFER
+        buf = bytearray(new_cap)
+        view = memoryview(buf)
+        if self.size:
+            if self.end > self.start:
+                end = self.end - self.start
+                view[:end] = old[self.start : self.end]
+            else:
+                first = old_cap - self.start
+                view[:first] = old[self.start : old_cap]
+                view[first : first + self.end] = old[: self.end]
+        self._buf = buf
+        self._view = view
+        self.start = 0
+        self.end = self.size
+
+    def writable(self) -> memoryview:
+        view = self._view
+        if view is None:
+            buf = bytearray(_RING_MIN)
+            view = memoryview(buf)
+            self._buf = buf
+            self._view = view
+        cap = len(view)
+        if self.size >= cap:
+            if cap < BUFFER:
+                self._grow()
+                view = self._view
+                assert view is not None
+                cap = len(view)
+                if self.size >= cap:
+                    return view[:0]
+            else:
+                return view[:0]
+        if self.size == 0:
+            self.start = 0
+            self.end = 0
+            return view
+        if self.end == cap:
+            self.end = 0
+        if self.end < self.start:
+            return view[self.end : self.start]
+        return view[self.end : cap]
+
+    def commit(self, n: int) -> None:
+        if n <= 0:
+            return
+        assert self._view is not None
+        cap = len(self._view)
+        end = self.end + n
+        self.end = end - cap if end >= cap else end
+        self.size += n
+
+    def consume(self, n: int) -> None:
+        if n <= 0:
+            return
+        self.size -= n
+        if self.size == 0:
+            self.start = 0
+            self.end = 0
+            return
+        assert self._view is not None
+        cap = len(self._view)
+        start = self.start + n
+        self.start = start - cap if start >= cap else start
+
+
+def _recv_into(sock, view: memoryview) -> int:
+    recv_into = getattr(sock, "recv_into", None)
+    if recv_into is not None:
+        return recv_into(view)
+    data = sock.recv(len(view))
+    if data:
+        view[: len(data)] = data
+        return len(data)
+    return 0
 
 
 class _MuxSession:
@@ -28,6 +148,7 @@ class _MuxSession:
         "to_remote",
         "to_tls",
         "counts",
+        "total",
         "read_tls",
         "read_remote",
         "remote_shutdown",
@@ -61,9 +182,10 @@ class _MuxSession:
         self.stopped = stopped
         self.on_done = on_done
         self.postfix_client = postfix_client
-        self.to_remote = bytearray()
-        self.to_tls = bytearray()
+        self.to_remote = _Ring()
+        self.to_tls = _Ring()
         self.counts = [0, 0]
+        self.total = 0
         self.read_tls = True
         self.read_remote = True
         self.remote_shutdown = False
@@ -91,7 +213,10 @@ class RelayMultiplexer:
         self._thread: threading.Thread | None = None
         self._wake_r: socket.socket | None = None
         self._wake_w: socket.socket | None = None
-        self._active_count = 0
+        # _active_total is written by submitters under _lock; _active_done is
+        # written exclusively by the mux thread, so completion never contends.
+        self._active_total = 0
+        self._active_done = 0
 
     def _ensure_started_locked(self) -> None:
         if self._started:
@@ -119,8 +244,8 @@ class RelayMultiplexer:
         self._signal_wake()
 
     def active_count(self) -> int:
-        with self._lock:
-            return self._active_count
+        active = self._active_total - self._active_done
+        return active if active > 0 else 0
 
     def submit(
         self,
@@ -151,7 +276,7 @@ class RelayMultiplexer:
                 closed_now = False
                 self._ensure_started_locked()
                 self._pending.append(sess)
-                self._active_count += 1
+                self._active_total += 1
         if closed_now:
             on_done([0, 0], "administrative_close")
             return
@@ -171,7 +296,7 @@ class RelayMultiplexer:
         wake_r = self._wake_r
         assert wake_r is not None
         selector = selectors.DefaultSelector()
-        selector.register(wake_r, selectors.EVENT_READ, ("wake", None))
+        selector.register(wake_r, _EVENT_READ, ("wake", None))
 
         def unregister_quiet(sock) -> None:
             try:
@@ -191,14 +316,15 @@ class RelayMultiplexer:
                 sess.remote_events = 0
             active.discard(sess)
             tls_pending.discard(sess)
-            with self._lock:
-                self._active_count = max(0, self._active_count - 1)
+            # Only the mux thread writes _active_done; submit incremented the
+            # matching _active_total under the lock, so completion is lock-free.
+            self._active_done += 1
             try:
                 sess.on_done(sess.counts, reason)
             except Exception:
                 pass
 
-        def sync_events(sess: _MuxSession) -> None:
+        def sync_events(sess: _MuxSession, pending: bool | None = None) -> None:
             if sess.finished:
                 return
             if (
@@ -227,14 +353,14 @@ class RelayMultiplexer:
             if (sess.read_tls and len(sess.to_remote) < BUFFER) or (
                 sess.to_tls and sess.tls_send_wants_read
             ):
-                want_tls |= selectors.EVENT_READ
+                want_tls |= _EVENT_READ
             if (sess.to_tls and not sess.tls_send_wants_read) or sess.tls_recv_wants_write:
-                want_tls |= selectors.EVENT_WRITE
+                want_tls |= _EVENT_WRITE
             want_remote = 0
             if sess.read_remote and len(sess.to_tls) < BUFFER:
-                want_remote |= selectors.EVENT_READ
+                want_remote |= _EVENT_READ
             if sess.to_remote:
-                want_remote |= selectors.EVENT_WRITE
+                want_remote |= _EVENT_WRITE
             try:
                 if want_tls != sess.tls_events:
                     if sess.tls_events and want_tls:
@@ -255,13 +381,18 @@ class RelayMultiplexer:
             except (OSError, ValueError):
                 finish(sess, "connection_closed")
                 return
-            try:
-                if sess.read_tls and len(sess.to_remote) < BUFFER and sess.tls.pending():
-                    tls_pending.add(sess)
-                else:
-                    tls_pending.discard(sess)
-            except OSError:
-                finish(sess, "connection_closed")
+            if pending is None:
+                try:
+                    pending = bool(
+                        sess.read_tls and len(sess.to_remote) < BUFFER and sess.tls.pending()
+                    )
+                except OSError:
+                    finish(sess, "connection_closed")
+                    return
+            if pending:
+                tls_pending.add(sess)
+            else:
+                tls_pending.discard(sess)
 
         def step_io(sess: _MuxSession, ready_tls: int, ready_remote: int) -> None:
             if sess.finished:
@@ -276,87 +407,123 @@ class RelayMultiplexer:
             if now - sess.last >= sess.idle_timeout:
                 finish(sess, "idle_timeout")
                 return
+            progress = False
             try:
                 if (
                     sess.read_tls
                     and len(sess.to_remote) < BUFFER
                     and (
-                        (ready_tls & selectors.EVENT_READ)
-                        or (sess.tls_recv_wants_write and (ready_tls & selectors.EVENT_WRITE))
+                        (ready_tls & _EVENT_READ)
+                        or (sess.tls_recv_wants_write and (ready_tls & _EVENT_WRITE))
                         or sess.tls.pending()
                     )
                 ):
-                    try:
-                        b = sess.tls.recv(
-                            min(
-                                BUFFER - len(sess.to_remote),
-                                sess.byte_limit - sum(sess.counts) + 1,
-                            )
-                        )
-                        sess.tls_recv_wants_write = False
-                        if b:
-                            if sum(sess.counts) + len(b) > sess.byte_limit:
+                    limit = sess.byte_limit - sess.total + 1
+                    free = BUFFER - len(sess.to_remote)
+                    want = free if free < limit else limit
+                    view = sess.to_remote.writable()
+                    if want > len(view):
+                        want = len(view)
+                    if want > 0:
+                        target = view if want == len(view) else view[:want]
+                        try:
+                            n = _recv_into(sess.tls, target)
+                            sess.tls_recv_wants_write = False
+                        except ssl.SSLWantReadError:
+                            sess.tls_recv_wants_write = False
+                            n = -1
+                        except ssl.SSLWantWriteError:
+                            sess.tls_recv_wants_write = True
+                            n = -1
+                        if n > 0:
+                            if sess.total + n > sess.byte_limit:
                                 finish(sess, "byte_limit")
                                 return
-                            sess.to_remote.extend(b)
-                            sess.counts[0] += len(b)
-                            sess.last = time.monotonic()
-                        else:
+                            sess.to_remote.commit(n)
+                            sess.counts[0] += n
+                            sess.total += n
+                            progress = True
+                        elif n == 0:
                             sess.read_tls = False
-                    except ssl.SSLWantReadError:
-                        sess.tls_recv_wants_write = False
-                    except ssl.SSLWantWriteError:
-                        sess.tls_recv_wants_write = True
-                if (
-                    sess.read_remote
-                    and len(sess.to_tls) < BUFFER
-                    and (ready_remote & selectors.EVENT_READ)
-                ):
-                    try:
-                        b = sess.remote.recv(
-                            min(BUFFER - len(sess.to_tls), sess.byte_limit - sum(sess.counts) + 1)
-                        )
-                        if b:
-                            if sum(sess.counts) + len(b) > sess.byte_limit:
+                if sess.read_remote and len(sess.to_tls) < BUFFER and (ready_remote & _EVENT_READ):
+                    limit = sess.byte_limit - sess.total + 1
+                    free = BUFFER - len(sess.to_tls)
+                    want = free if free < limit else limit
+                    view = sess.to_tls.writable()
+                    if want > len(view):
+                        want = len(view)
+                    if want > 0:
+                        target = view if want == len(view) else view[:want]
+                        try:
+                            n = _recv_into(sess.remote, target)
+                        except BlockingIOError:
+                            n = -1
+                        if n > 0:
+                            if sess.total + n > sess.byte_limit:
                                 finish(sess, "byte_limit")
                                 return
-                            sess.to_tls.extend(b)
-                            sess.counts[1] += len(b)
-                            sess.last = time.monotonic()
-                        else:
+                            sess.to_tls.commit(n)
+                            sess.counts[1] += n
+                            sess.total += n
+                            progress = True
+                        elif n == 0:
                             sess.read_remote = False
-                    except BlockingIOError:
-                        pass
-                if sess.to_remote and (ready_remote & selectors.EVENT_WRITE):
+                if sess.to_remote and (ready_remote & _EVENT_WRITE):
+                    buf = sess.to_remote
                     try:
-                        n = sess.remote.send(sess.to_remote)
-                        del sess.to_remote[:n]
-                        if n:
-                            sess.last = time.monotonic()
+                        while True:
+                            view = buf.readable()
+                            if view is None:
+                                break
+                            n = sess.remote.send(view)
+                            if n > 0:
+                                buf.consume(n)
+                                progress = True
+                            if n <= 0 or n < len(view):
+                                break
                     except BlockingIOError:
                         pass
                 if sess.to_tls and (
-                    (ready_tls & selectors.EVENT_WRITE)
-                    or (sess.tls_send_wants_read and (ready_tls & selectors.EVENT_READ))
+                    (ready_tls & _EVENT_WRITE)
+                    or (sess.tls_send_wants_read and (ready_tls & _EVENT_READ))
                 ):
-                    try:
-                        n = sess.tls.send(sess.to_tls)
-                        del sess.to_tls[:n]
+                    buf = sess.to_tls
+                    while True:
+                        view = buf.readable()
+                        if view is None:
+                            break
+                        try:
+                            n = sess.tls.send(view)
+                        except ssl.SSLWantReadError:
+                            sess.tls_send_wants_read = True
+                            break
+                        except ssl.SSLWantWriteError:
+                            sess.tls_send_wants_read = False
+                            break
                         sess.tls_send_wants_read = False
-                        if n:
-                            sess.last = time.monotonic()
-                    except ssl.SSLWantReadError:
-                        sess.tls_send_wants_read = True
-                    except ssl.SSLWantWriteError:
-                        sess.tls_send_wants_read = False
+                        if n > 0:
+                            buf.consume(n)
+                            progress = True
+                        if n <= 0 or n < len(view):
+                            break
             except ssl.SSLError:
                 finish(sess, "tls_rejected")
                 return
             except OSError:
                 finish(sess, "connection_closed")
                 return
-            sync_events(sess)
+            if progress:
+                sess.last = time.monotonic()
+            try:
+                pending = bool(
+                    sess.read_tls and len(sess.to_remote) < BUFFER and sess.tls.pending()
+                )
+            except OSError:
+                finish(sess, "connection_closed")
+                return
+            sync_events(sess, pending)
 
+        per_session: dict[_MuxSession, int] = {}
         next_sweep = time.monotonic() + 0.25
         try:
             while True:
@@ -387,11 +554,15 @@ class RelayMultiplexer:
                 if tls_pending:
                     wait = 0.0
                 elif active:
-                    wait = max(0.0, min(0.25, next_sweep - now))
+                    wait = next_sweep - now
+                    if wait <= 0.0:
+                        wait = 0.0
+                    elif wait > 0.25:
+                        wait = 0.25
                 else:
                     wait = 0.5
                 ready_events = selector.select(timeout=wait)
-                per_session: dict[_MuxSession, list[int]] = {}
+                per_session.clear()
                 for key, mask in ready_events:
                     kind, sess = key.data
                     if kind == "wake":
@@ -402,19 +573,19 @@ class RelayMultiplexer:
                         except OSError:
                             pass
                         continue
-                    flags = per_session.get(sess)
-                    if flags is None:
-                        flags = [0, 0]
-                        per_session[sess] = flags
+                    # Low byte: TLS event mask; high byte: remote event mask.
+                    flags = per_session.get(sess, 0)
                     if kind == "tls":
-                        flags[0] |= mask
+                        flags |= mask
                     else:
-                        flags[1] |= mask
-                for sess in tuple(tls_pending):
-                    if sess not in per_session:
-                        per_session[sess] = [0, 0]
-                for sess, (r_tls, r_rem) in per_session.items():
-                    step_io(sess, r_tls, r_rem)
+                        flags |= mask << 8
+                    per_session[sess] = flags
+                if tls_pending:
+                    for sess in tls_pending:
+                        if sess not in per_session:
+                            per_session[sess] = 0
+                for sess, flags in per_session.items():
+                    step_io(sess, flags & 0xFF, (flags >> 8) & 0xFF)
                 now = time.monotonic()
                 if woke or now >= next_sweep:
                     next_sweep = now + 0.25
@@ -449,9 +620,10 @@ def relay(tls, remote, *, idle_timeout, session_timeout, byte_limit, stopped):
     tls.setblocking(False)
     remote.setblocking(False)
     start = last = time.monotonic()
-    to_remote = bytearray()
-    to_tls = bytearray()
+    to_remote = _Ring()
+    to_tls = _Ring()
     counts = [0, 0]
+    total = 0
     read_tls = read_remote = True
     remote_shutdown = False
     tls_recv_wants_write = tls_send_wants_read = False
@@ -480,13 +652,13 @@ def relay(tls, remote, *, idle_timeout, session_timeout, byte_limit, stopped):
             want_tls = 0
             want_remote = 0
             if (read_tls and len(to_remote) < BUFFER) or (to_tls and tls_send_wants_read):
-                want_tls |= selectors.EVENT_READ
+                want_tls |= _EVENT_READ
             if (to_tls and not tls_send_wants_read) or tls_recv_wants_write:
-                want_tls |= selectors.EVENT_WRITE
+                want_tls |= _EVENT_WRITE
             if read_remote and len(to_tls) < BUFFER:
-                want_remote |= selectors.EVENT_READ
+                want_remote |= _EVENT_READ
             if to_remote:
-                want_remote |= selectors.EVENT_WRITE
+                want_remote |= _EVENT_WRITE
             if want_tls != tls_events:
                 if tls_events and want_tls:
                     selector.modify(tls, want_tls)
@@ -506,62 +678,106 @@ def relay(tls, remote, *, idle_timeout, session_timeout, byte_limit, stopped):
             wait = min(0.5, idle_timeout - (now - last), session_timeout - (now - start))
             if read_tls and len(to_remote) < BUFFER and tls.pending():
                 wait = 0
-            ready_r = set()
-            ready_w = set()
+            tls_ready = 0
+            remote_ready = 0
             for key, mask in selector.select(timeout=max(0, wait)):
-                if mask & selectors.EVENT_READ:
-                    ready_r.add(key.fileobj)
-                if mask & selectors.EVENT_WRITE:
-                    ready_w.add(key.fileobj)
+                fileobj = key.fileobj
+                if fileobj is tls:
+                    tls_ready |= mask
+                elif fileobj is remote:
+                    remote_ready |= mask
+            progress = False
             if (
                 read_tls
                 and len(to_remote) < BUFFER
-                and (tls in ready_r or (tls_recv_wants_write and tls in ready_w) or tls.pending())
+                and (
+                    (tls_ready & _EVENT_READ)
+                    or (tls_recv_wants_write and (tls_ready & _EVENT_WRITE))
+                    or tls.pending()
+                )
             ):
-                try:
-                    b = tls.recv(min(BUFFER - len(to_remote), byte_limit - sum(counts) + 1))
-                    tls_recv_wants_write = False
-                    if b:
-                        if sum(counts) + len(b) > byte_limit:
+                limit = byte_limit - total + 1
+                free = BUFFER - len(to_remote)
+                want = free if free < limit else limit
+                view = to_remote.writable()
+                if want > len(view):
+                    want = len(view)
+                if want > 0:
+                    target = view if want == len(view) else view[:want]
+                    try:
+                        n = _recv_into(tls, target)
+                        tls_recv_wants_write = False
+                    except ssl.SSLWantReadError:
+                        tls_recv_wants_write = False
+                        n = -1
+                    except ssl.SSLWantWriteError:
+                        tls_recv_wants_write = True
+                        n = -1
+                    if n > 0:
+                        if total + n > byte_limit:
                             return counts, "byte_limit"
-                        to_remote.extend(b)
-                        counts[0] += len(b)
-                        last = time.monotonic()
-                    else:
+                        to_remote.commit(n)
+                        counts[0] += n
+                        total += n
+                        progress = True
+                    elif n == 0:
                         read_tls = False
-                except ssl.SSLWantReadError:
-                    tls_recv_wants_write = False
-                except ssl.SSLWantWriteError:
-                    tls_recv_wants_write = True
-            if read_remote and len(to_tls) < BUFFER and remote in ready_r:
-                try:
-                    b = remote.recv(min(BUFFER - len(to_tls), byte_limit - sum(counts) + 1))
-                    if b:
-                        if sum(counts) + len(b) > byte_limit:
+            if read_remote and len(to_tls) < BUFFER and (remote_ready & _EVENT_READ):
+                limit = byte_limit - total + 1
+                free = BUFFER - len(to_tls)
+                want = free if free < limit else limit
+                view = to_tls.writable()
+                if want > len(view):
+                    want = len(view)
+                if want > 0:
+                    target = view if want == len(view) else view[:want]
+                    try:
+                        n = _recv_into(remote, target)
+                    except BlockingIOError:
+                        n = -1
+                    if n > 0:
+                        if total + n > byte_limit:
                             return counts, "byte_limit"
-                        to_tls.extend(b)
-                        counts[1] += len(b)
-                        last = time.monotonic()
-                    else:
+                        to_tls.commit(n)
+                        counts[1] += n
+                        total += n
+                        progress = True
+                    elif n == 0:
                         read_remote = False
+            if to_remote and (remote_ready & _EVENT_WRITE):
+                try:
+                    while True:
+                        view = to_remote.readable()
+                        if view is None:
+                            break
+                        n = remote.send(view)
+                        if n > 0:
+                            to_remote.consume(n)
+                            progress = True
+                        if n <= 0 or n < len(view):
+                            break
                 except BlockingIOError:
                     pass
-            if to_remote and remote in ready_w:
-                try:
-                    n = remote.send(to_remote)
-                    del to_remote[:n]
-                    if n:
-                        last = time.monotonic()
-                except BlockingIOError:
-                    pass
-            if to_tls and (tls in ready_w or (tls_send_wants_read and tls in ready_r)):
-                try:
-                    n = tls.send(to_tls)
-                    del to_tls[:n]
+            if to_tls and (
+                (tls_ready & _EVENT_WRITE) or (tls_send_wants_read and (tls_ready & _EVENT_READ))
+            ):
+                while True:
+                    view = to_tls.readable()
+                    if view is None:
+                        break
+                    try:
+                        n = tls.send(view)
+                    except ssl.SSLWantReadError:
+                        tls_send_wants_read = True
+                        break
+                    except ssl.SSLWantWriteError:
+                        tls_send_wants_read = False
+                        break
                     tls_send_wants_read = False
-                    if n:
-                        last = time.monotonic()
-                except ssl.SSLWantReadError:
-                    tls_send_wants_read = True
-                except ssl.SSLWantWriteError:
-                    tls_send_wants_read = False
+                    if n > 0:
+                        to_tls.consume(n)
+                        progress = True
+                    if n <= 0 or n < len(view):
+                        break
+            if progress:
+                last = time.monotonic()

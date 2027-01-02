@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import ipaddress
 import json
 import os
 import re
 import secrets
+import selectors
 import signal
 import socket
 import ssl
@@ -15,6 +17,7 @@ import struct
 import threading
 import time
 from collections import deque
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -30,11 +33,225 @@ from proxy_runtime import (
     _signed,
     _verify_signed,
 )
-from server_config import VERSION, load, read_file
+from server_config import VERSION, load, read_file, unique
 
 
 class Rejected(Exception):
     pass
+
+
+_REQUEST_ID_RE = re.compile(r"[A-Za-z0-9_-]{8,64}\Z")
+
+
+# Destination IP literals are validated with ipaddress and cached so the common
+# dotted-quad form is not reparsed on every admission.
+_DESTINATION_CACHE: dict[str, object] = {}
+_DESTINATION_CACHE_MAX = 4096
+
+
+def _set_nodelay(sock) -> None:
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except (OSError, AttributeError, TypeError):
+        pass
+
+
+def _fast_destination(value: str):
+    """Parse a destination IP literal, caching repeat destinations."""
+    cached = _DESTINATION_CACHE.get(value)
+    if cached is not None:
+        return cached
+    destination = ipaddress.ip_address(value)
+    if len(_DESTINATION_CACHE) >= _DESTINATION_CACHE_MAX:
+        _DESTINATION_CACHE.clear()
+    _DESTINATION_CACHE[value] = destination
+    return destination
+
+
+class _Connector:
+    """Single-thread non-blocking TCP connector for upstream MX connects.
+
+    Slow or unreachable destinations no longer pin handshake workers: the
+    handshake worker submits the bound remote socket and is released; this
+    selector loop tracks connect completion and deadlines and discharges the
+    completion callback on a small bounded worker pool.
+    """
+
+    def __init__(self, *, name: str = "aegis-proxy-connect", callback_workers: int = 8):
+        self._lock = threading.Lock()
+        self._pending: deque[tuple[socket.socket, float, Callable[[bool], None]]] = deque()
+        self._wake_r, self._wake_w = socket.socketpair()
+        self._wake_r.setblocking(False)
+        self._wake_w.setblocking(False)
+        self._closed = False
+        self._callbacks = ThreadPoolExecutor(
+            max_workers=callback_workers, thread_name_prefix=name + "-done"
+        )
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def _signal_wake(self) -> None:
+        wake_w = self._wake_w
+        if wake_w is None:
+            return
+        try:
+            wake_w.send(b"\x01")
+        except OSError:
+            pass
+
+    def _dispatch(self, callback: Callable[[bool], None], ok: bool) -> None:
+        try:
+            self._callbacks.submit(callback, ok)
+        except RuntimeError:
+            try:
+                callback(ok)
+            except Exception:
+                pass
+
+    def start(
+        self,
+        sock: socket.socket,
+        address: tuple,
+        timeout: float,
+        callback: Callable[[bool], None],
+    ) -> bool:
+        """Start a non-blocking connect.
+
+        Returns True when connect already resolved (callback invoked inline),
+        False when it is in flight (callback will run on the callback pool).
+        """
+        sock_nonblocking = False
+        try:
+            sock.setblocking(False)
+            sock_nonblocking = True
+            err = sock.connect_ex(address)
+        except OSError:
+            err = errno.EINVAL
+        if err == 0:
+            callback(True)
+            return True
+        if err not in (errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, errno.EINTR):
+            callback(False)
+            return True
+        if not sock_nonblocking:
+            callback(False)
+            return True
+        item = (sock, time.monotonic() + timeout, callback)
+        with self._lock:
+            if self._closed:
+                closed = True
+            else:
+                closed = False
+                self._pending.append(item)
+        if closed:
+            self._dispatch(callback, False)
+            return False
+        self._signal_wake()
+        return False
+
+    def close(self, timeout: float = 2.0) -> None:
+        with self._lock:
+            self._closed = True
+        self._signal_wake()
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=timeout)
+        self._callbacks.shutdown(wait=True)
+
+    def _run(self) -> None:
+        selector = selectors.DefaultSelector()
+        wake_r = self._wake_r
+        assert wake_r is not None
+        selector.register(wake_r, selectors.EVENT_READ, None)
+        # Track in-flight connects by integer fd, not socket object identity:
+        # callers may close a pending socket and the OS may immediately reuse
+        # its descriptor for another connect.
+        pending: dict[int, tuple[socket.socket, float, Callable[[bool], None]]] = {}
+
+        def drop(fd: int) -> None:
+            try:
+                selector.unregister(fd)
+            except (KeyError, ValueError, OSError):
+                pass
+
+        try:
+            while True:
+                with self._lock:
+                    closing = self._closed
+                    new_items = list(self._pending)
+                    self._pending.clear()
+                for sock, deadline, callback in new_items:
+                    if closing:
+                        self._dispatch(callback, False)
+                        continue
+                    try:
+                        fd = sock.fileno()
+                        if fd < 0:
+                            raise ValueError("closed socket")
+                        try:
+                            selector.register(fd, selectors.EVENT_WRITE, callback)
+                        except KeyError:
+                            # Descriptor was reused while an old connect entry
+                            # was still registered: retire the stale owner and
+                            # register the new socket cleanly.
+                            stale = pending.pop(fd, None)
+                            drop(fd)
+                            if stale is not None:
+                                self._dispatch(stale[2], False)
+                            selector.register(fd, selectors.EVENT_WRITE, callback)
+                    except (KeyError, ValueError, OSError):
+                        self._dispatch(callback, False)
+                        continue
+                    pending[fd] = (sock, deadline, callback)
+                if closing:
+                    break
+                now = time.monotonic()
+                if pending:
+                    wait = min(deadline for _, deadline, _ in pending.values()) - now
+                    if wait < 0.0:
+                        wait = 0.0
+                    elif wait > 0.25:
+                        wait = 0.25
+                else:
+                    wait = 0.5
+                for key, _mask in selector.select(timeout=wait):
+                    sock = key.fileobj
+                    if key.data is None:
+                        try:
+                            while wake_r.recv(4096):
+                                pass
+                        except OSError:
+                            pass
+                        continue
+                    info = pending.pop(key.fd, None)
+                    if info is None:
+                        continue
+                    _sock, _deadline, callback = info
+                    drop(key.fd)
+                    try:
+                        so_error = _sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+                    except OSError:
+                        so_error = errno.EBADF
+                    self._dispatch(callback, so_error == 0)
+                now = time.monotonic()
+                expired = [fd for fd, (_, deadline, _) in pending.items() if deadline <= now]
+                for fd in expired:
+                    _sock, _deadline, callback = pending.pop(fd)
+                    drop(fd)
+                    self._dispatch(callback, False)
+        finally:
+            for _sock, _deadline, callback in pending.values():
+                self._dispatch(callback, False)
+            pending.clear()
+            drop(wake_r)
+            selector.close()
+            for sock in (self._wake_r, self._wake_w):
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            self._wake_r = None
+            self._wake_w = None
 
 
 class Server:
@@ -56,6 +273,7 @@ class Server:
         self._replay_order = deque()
         self.workers = set()
         self._mux: RelayMultiplexer | None = None
+        self._connector: _Connector | None = None
         self.rejected = 0
         self.completed = 0
         self.last_reload_ok = True
@@ -67,6 +285,9 @@ class Server:
         self._last_health_signature = None
         self._last_health_at_capacity = False
         self._last_capacity_health_write = None
+        self._evidence_queue = None
+        self._evidence_cond = None
+        self._evidence_max = 8192
         self.config.signing_key = self.signing_key(self.config)
         family = socket.AF_INET if self.config.source_address.version == 4 else socket.AF_INET6
         # Kernel ownership check; no IP_FREEBIND or capability that could bypass it.
@@ -77,7 +298,7 @@ class Server:
             self.listener.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self.listener.bind((self.config.listen_host, self.config.listen_port))
-        self.listener.listen(min(max(self.config.maximum_connections, 128), 2048))
+        self.listener.listen(max(1024, min(self.config.maximum_connections, 2048)))
         self.listener.settimeout(0.5)
         self.write_health(force=True)
 
@@ -91,20 +312,52 @@ class Server:
         return k
 
     def write_health(self, *, force: bool = False) -> bool:
+        # Fast path: skip taking the hot-path lock when the steady-state
+        # heartbeat would be throttled anyway. All inputs are read atomically
+        # enough for this pure throttle check; the locked section re-validates.
         now_mono = time.monotonic()
+        last_write = getattr(self, "_last_health_write", None)
+        last_signature = getattr(self, "_last_health_signature", None)
+        was_at_capacity = getattr(self, "_last_health_at_capacity", False)
+        last_capacity_write = getattr(self, "_last_capacity_health_write", None)
+        active = len(self.sessions)
+        at_capacity = active >= self.config.maximum_connections
+        signature = (
+            self.state,
+            self.last_reload_ok,
+            self.config.digest,
+            self.config.configuration_version,
+        )
+        entering_capacity = (
+            at_capacity
+            and not was_at_capacity
+            and (
+                last_capacity_write is None
+                or now_mono - last_capacity_write >= self.HEALTH_WRITE_INTERVAL_SECONDS
+            )
+        )
+        if (
+            not force
+            and last_write is not None
+            and signature == last_signature
+            and not entering_capacity
+            and now_mono - last_write < self.HEALTH_WRITE_INTERVAL_SECONDS
+        ):
+            return False
         with self.lock:
-            active = len(self.sessions)
-            at_capacity = active >= self.config.maximum_connections
+            now_mono = time.monotonic()
+            last_write = getattr(self, "_last_health_write", None)
+            last_signature = getattr(self, "_last_health_signature", None)
+            was_at_capacity = getattr(self, "_last_health_at_capacity", False)
+            last_capacity_write = getattr(self, "_last_capacity_health_write", None)
             signature = (
                 self.state,
                 self.last_reload_ok,
                 self.config.digest,
                 self.config.configuration_version,
             )
-            last_write = getattr(self, "_last_health_write", None)
-            last_signature = getattr(self, "_last_health_signature", None)
-            was_at_capacity = getattr(self, "_last_health_at_capacity", False)
-            last_capacity_write = getattr(self, "_last_capacity_health_write", None)
+            active = len(self.sessions)
+            at_capacity = active >= self.config.maximum_connections
             entering_capacity = (
                 at_capacity
                 and not was_at_capacity
@@ -186,11 +439,43 @@ class Server:
         if changed and hasattr(self, "config"):
             self.write_health(force=True)
 
+    @staticmethod
+    def _same_signing_key(old, new) -> bool:
+        from cryptography.hazmat.primitives import serialization
+
+        old_path = getattr(old, "proxy_signing_key", None)
+        new_path = getattr(new, "proxy_signing_key", None)
+        previous = getattr(old, "signing_key", None)
+        if not old_path or not new_path or previous is None:
+            return False
+        try:
+            with open(new_path, "rb") as f:
+                current = f.read(65537)
+            if isinstance(previous, (bytes, bytearray)):
+                previous_pem = bytes(previous)
+            else:
+                previous_pem = previous.private_bytes(
+                    encoding=serialization.Encoding.PEM,
+                    format=serialization.PrivateFormat.PKCS8,
+                    encryption_algorithm=serialization.NoEncryption(),
+                )
+        except (OSError, ValueError, TypeError):
+            return False
+        if old_path != new_path:
+            return False
+        return current == previous_pem
+
     def reload(self):
         try:
+            old = getattr(self, "config", None)
             cfg = load(self.path, allow_test=self.allow_test)
-            cfg.signing_key = self.signing_key(cfg)
-            old = self.config
+            # Reuse the already-loaded Ed25519 key object when the signing key
+            # file still holds the same key.
+            previous_key = getattr(old, "signing_key", None) if old is not None else None
+            if previous_key is not None and self._same_signing_key(old, cfg):
+                cfg.signing_key = previous_key
+            else:
+                cfg.signing_key = self.signing_key(cfg)
             fixed = (
                 "listen_host",
                 "listen_port",
@@ -289,6 +574,50 @@ class Server:
         handshake_pool = ThreadPoolExecutor(
             max_workers=pool_workers, thread_name_prefix="aegis-proxy-hs"
         )
+        connector = _Connector(name="aegis-proxy-connect", callback_workers=min(16, pool_workers))
+        self._connector = connector
+        # Bound queued handshakes so a burst of slow/unauthenticated connections
+        # cannot pin unbounded sockets in the pool queue or hold them past their
+        # absolute header deadline before a worker even starts.
+        handshake_slots = threading.BoundedSemaphore(pool_workers * 2)
+        # Dedicated evidence writer offloads JSON serialization/signing and
+        # blocking stdout writes off the single relay mux thread and handshake
+        # workers. The queue is bounded so a stalled stdout cannot grow memory
+        # unboundedly; overflow falls back to a synchronous write.
+        evidence_queue: deque[tuple[dict, object]] = deque()
+        evidence_max = 8192
+        evidence_cond = threading.Condition()
+        evidence_stop = False
+
+        def evidence_worker() -> None:
+            while True:
+                with evidence_cond:
+                    while not evidence_queue and not evidence_stop:
+                        evidence_cond.wait()
+                    if not evidence_queue and evidence_stop:
+                        return
+                    evidence, signing_key = evidence_queue.popleft()
+                try:
+                    record = {"event": "proxy_evidence", **_signed(evidence, signing_key)}
+                    print(json.dumps(record, sort_keys=True), flush=True)
+                except Exception:
+                    pass
+
+        evidence_thread = threading.Thread(
+            target=evidence_worker, name="aegis-proxy-evidence", daemon=True
+        )
+        evidence_thread.start()
+        self._evidence_queue = evidence_queue
+        self._evidence_cond = evidence_cond
+        self._evidence_max = evidence_max
+
+        def drain_evidence() -> None:
+            nonlocal evidence_stop
+            with evidence_cond:
+                evidence_stop = True
+                evidence_cond.notify_all()
+            evidence_thread.join(timeout=2.0)
+
         print(json.dumps({"event": "proxy_ready", "version": VERSION}), flush=True)
         try:
             while not self.stopping:
@@ -300,8 +629,10 @@ class Server:
                     raw, peer = self.listener.accept()
                 except TimeoutError:
                     continue
+                _set_nodelay(raw)
                 peer_ip = ipaddress.ip_address(peer[0])
                 cfg = self.config
+                rejected = False
                 with self.lock:
                     now = time.monotonic()
                     rate = cfg.maximum_new_connections_per_second
@@ -316,33 +647,40 @@ class Server:
                         or not any(peer_ip in n for n in cfg.allowed_peer_cidrs)
                     ):
                         self.rejected += 1
-                        raw.close()
-                        continue
-                    self.open_tokens -= 1
-                    token = object()
-                    session = {
-                        "sockets": [raw],
-                        "closed": False,
-                        "generation": self.generation,
-                    }
-                    self.sessions[token] = session
-                    try:
-                        fut = handshake_pool.submit(
-                            self._handle_session,
-                            token,
-                            session,
-                            raw,
-                            peer_ip,
-                            cfg,
-                            mux,
-                        )
-                    except BaseException:
-                        self.sessions.pop(token, None)
-                        session["sockets"] = []
-                        raw.close()
-                        raise
-                    self.workers.add(fut)
-                    fut.add_done_callback(self._drop_worker)
+                        rejected = True
+                    elif not handshake_slots.acquire(blocking=False):
+                        self.rejected += 1
+                        rejected = True
+                    else:
+                        self.open_tokens -= 1
+                        token = object()
+                        session = {
+                            "sockets": [raw],
+                            "closed": False,
+                            "generation": self.generation,
+                        }
+                        self.sessions[token] = session
+                        try:
+                            fut = handshake_pool.submit(
+                                self._handle_session,
+                                token,
+                                session,
+                                raw,
+                                peer_ip,
+                                cfg,
+                                mux,
+                            )
+                        except BaseException:
+                            handshake_slots.release()
+                            self.sessions.pop(token, None)
+                            session["sockets"] = []
+                            raw.close()
+                            raise
+                        self.workers.add(fut)
+                        fut.add_done_callback(self._drop_worker)
+                        fut.add_done_callback(lambda _f: handshake_slots.release())
+                if rejected:
+                    raw.close()
         finally:
             if "halted" in self._pending_signals:
                 self.change_state("halted")
@@ -357,6 +695,9 @@ class Server:
             mux.close(timeout=2.0)
             handshake_pool.shutdown(wait=True, cancel_futures=False)
             self._mux = None
+            self._connector = None
+            connector.close(timeout=2.0)
+            drain_evidence()
             self.write_health(force=True)
 
     def _drop_worker(self, future) -> None:
@@ -380,7 +721,6 @@ class Server:
         size = struct.unpack("!I", read(4))[0]
         if not 1 <= size <= 4096:
             raise Rejected("frame_size_invalid")
-        from server_config import unique
 
         value = json.loads(read(size), object_pairs_hook=unique)
         if not isinstance(value, dict):
@@ -410,7 +750,7 @@ class Server:
             if v[k] != getattr(cfg, k):
                 raise Rejected("identity_not_authorized")
         request_id = v["request_id"]
-        if not isinstance(request_id, str) or not re.fullmatch("[A-Za-z0-9_-]{8,64}", request_id):
+        if not isinstance(request_id, str) or not _REQUEST_ID_RE.fullmatch(request_id):
             raise Rejected("request_id_invalid")
         if not binding or v["channel_binding"] != _encode(hashlib.sha256(binding).digest()):
             raise Rejected("channel_binding_invalid")
@@ -426,7 +766,7 @@ class Server:
         if not isinstance(v["destination_ip"], str):
             raise Rejected("destination_not_allowed")
         try:
-            destination = ipaddress.ip_address(v["destination_ip"])
+            destination = _fast_destination(v["destination_ip"])
         except ValueError:
             raise Rejected("destination_not_allowed") from None
         if (
@@ -532,13 +872,18 @@ class Server:
             "bytes_from_destination": counts[1],
             "duration_ms": int((time.monotonic() - start) * 1000),
         }
-        print(
-            json.dumps(
-                {"event": "proxy_evidence", **_signed(evidence, cfg.signing_key)},
-                sort_keys=True,
-            ),
-            flush=True,
-        )
+        queue = getattr(self, "_evidence_queue", None)
+        if queue is not None:
+            # Capture the signing key with the record so a concurrent config
+            # reload cannot mismatch evidence with the session's key.
+            cond = self._evidence_cond
+            with cond:
+                if len(queue) < self._evidence_max:
+                    queue.append((evidence, cfg.signing_key))
+                    cond.notify()
+                    return
+        record = {"event": "proxy_evidence", **_signed(evidence, cfg.signing_key)}
+        print(json.dumps(record, sort_keys=True), flush=True)
 
     def _handle_session(self, token, session, raw, peer, cfg, mux: RelayMultiplexer | None):
         tls = remote = None
@@ -564,8 +909,8 @@ class Server:
             binding = tls.get_channel_binding("tls-unique")
             self.challenge(tls, cfg, session, binding, deadline)
             request = self.frame(tls, deadline)
-            if isinstance(request.get("request_id"), str) and re.fullmatch(
-                "[A-Za-z0-9_-]{8,64}", request["request_id"]
+            if isinstance(request.get("request_id"), str) and _REQUEST_ID_RE.fullmatch(
+                request["request_id"]
             ):
                 request_id = request["request_id"]
             try:
@@ -583,12 +928,39 @@ class Server:
                     if session["closed"]:
                         raise Rejected("proxy_not_active")
                     session["sockets"].append(remote)
-                remote.settimeout(cfg.connect_timeout)
                 remote.bind((cfg.source_ip, 0))
+                _set_nodelay(remote)
+                connector = getattr(self, "_connector", None)
+                if connector is not None:
+                    # Mark handed off before start(): an immediately-resolved
+                    # connect invokes the callback inline (including failure)
+                    # and must not be double-finalized by this frame's finally.
+                    handed_off = True
+                    connector.start(
+                        remote,
+                        (dest, 25),
+                        cfg.connect_timeout,
+                        lambda ok: self._complete_upstream(
+                            ok,
+                            token,
+                            session,
+                            raw,
+                            tls,
+                            remote,
+                            cfg,
+                            request,
+                            request_id,
+                            start,
+                            mux,
+                        ),
+                    )
+                    return
+                remote.settimeout(cfg.connect_timeout)
                 remote.connect((dest, 25))
                 with self.lock:
                     if session["closed"]:
                         raise Rejected("proxy_not_active")
+                remote.settimeout(None)
             except (Rejected, OSError) as e:
                 reason = str(e) if isinstance(e, Rejected) else "destination_connect_failed"
                 self.response(tls, cfg, request_id, request, "rejected", reason)
@@ -600,6 +972,98 @@ class Server:
             if mux is not None:
                 # Hand off the established TLS<->TCP tunnel to the single epoll
                 # multiplexer thread and free this handshake worker immediately.
+                handed_off = True
+                mux.submit(
+                    tls,
+                    remote,
+                    idle_timeout=cfg.idle_timeout,
+                    session_timeout=remaining_session,
+                    byte_limit=cfg.maximum_session_bytes,
+                    stopped=lambda: session["closed"],
+                    on_done=lambda final_counts, final_term: self._finalize_session(
+                        token,
+                        session,
+                        raw,
+                        tls,
+                        remote,
+                        cfg,
+                        request_id,
+                        start,
+                        final_counts,
+                        final_term,
+                        True,
+                    ),
+                )
+                return
+            counts, terminal = relay(
+                tls,
+                remote,
+                idle_timeout=cfg.idle_timeout,
+                session_timeout=remaining_session,
+                byte_limit=cfg.maximum_session_bytes,
+                stopped=lambda: session["closed"],
+            )
+        except Rejected as e:
+            terminal = str(e)
+        except TimeoutError:
+            terminal = "connection_timeout"
+        except ssl.SSLError:
+            terminal = "tls_rejected"
+        except (ValueError, TypeError, OverflowError, RecursionError):
+            terminal = "request_invalid"
+        except OSError:
+            terminal = "connection_closed"
+        finally:
+            if not handed_off:
+                self._finalize_session(
+                    token,
+                    session,
+                    raw,
+                    tls,
+                    remote,
+                    cfg,
+                    request_id,
+                    start,
+                    counts,
+                    terminal,
+                    admitted,
+                )
+
+    def _complete_upstream(
+        self,
+        ok,
+        token,
+        session,
+        raw,
+        tls,
+        remote,
+        cfg,
+        request,
+        request_id,
+        start,
+        mux: RelayMultiplexer | None,
+    ) -> None:
+        """Finish an asynchronous upstream connect; runs on the connector pool."""
+        counts = [0, 0]
+        terminal = "destination_connect_failed"
+        admitted = False
+        handed_off = False
+        try:
+            try:
+                if not ok:
+                    raise Rejected("destination_connect_failed")
+                with self.lock:
+                    if session["closed"]:
+                        raise Rejected("proxy_not_active")
+            except Rejected as e:
+                reason = str(e)
+                self.response(tls, cfg, request_id, request, "rejected", reason)
+                terminal = reason
+                return
+            self.response(tls, cfg, request_id, request, "accepted", "connection_admitted")
+            admitted = True
+            remaining_session = max(0.001, cfg.session_timeout - (time.monotonic() - start))
+            if mux is not None:
                 handed_off = True
                 mux.submit(
                     tls,

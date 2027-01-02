@@ -131,7 +131,7 @@ def test_client_credentials_cache_reuses_and_invalidates_on_stat_change(
 
     third = _client_credentials(args)
     assert third[0] is not first[0]
-    assert counts == {"ssl": 2, "priv": 2, "pub": 2}
+    assert counts == {"ssl": 2, "priv": 1, "pub": 1}
 
     # mtime_ns change on Ed25519 key also invalidates the cache.
     signing_path = Path(args.edge_signing_key)
@@ -140,7 +140,7 @@ def test_client_credentials_cache_reuses_and_invalidates_on_stat_change(
 
     fourth = _client_credentials(args)
     assert fourth[1] is not third[1]
-    assert counts == {"ssl": 3, "priv": 3, "pub": 3}
+    assert counts == {"ssl": 2, "priv": 2, "pub": 1}
 
     # no_client_cert=True caches independently without statting client_cert/client_key.
     no_cert_args = SimpleNamespace(**vars(args))
@@ -150,9 +150,9 @@ def test_client_credentials_cache_reuses_and_invalidates_on_stat_change(
     no_cert_first = _client_credentials(no_cert_args)
     no_cert_second = _client_credentials(no_cert_args)
     assert no_cert_first[0] is no_cert_second[0]
-    assert counts == {"ssl": 4, "priv": 4, "pub": 4}
+    assert counts == {"ssl": 3, "priv": 2, "pub": 1}
 
-    # Standalone helpers also cache by file stat signature.
+    # Standalone helpers share the underlying caches and cache by file stat signature.
     ctx1 = _client_context(args)
     ctx2 = _client_context(args)
     assert ctx1 is ctx2
@@ -162,4 +162,4 @@ def test_client_credentials_cache_reuses_and_invalidates_on_stat_change(
     pub1 = _public_key(args.proxy_signing_public_key)
     pub2 = _public_key(args.proxy_signing_public_key)
     assert pub1 is pub2
-    assert counts == {"ssl": 5, "priv": 5, "pub": 5}
+    assert counts == {"ssl": 3, "priv": 2, "pub": 1}

@@ -35,6 +35,11 @@ _CREDENTIAL_CACHE_MAX_ENTRIES = 128
 _T = TypeVar("_T")
 _StatKey = tuple[int, int, int]
 _CREDENTIAL_CACHE_LOCK = threading.Lock()
+# Hot connections reuse file stat signatures for a short window so credential
+# lookups avoid repeated stat() syscalls on every connection while still
+# observing atomic file replacement within _STAT_CACHE_TTL seconds.
+_STAT_CACHE_TTL = 1.0
+_STAT_CACHE: dict[str, tuple[float, _StatKey]] = {}
 _CREDENTIAL_CACHE: OrderedDict[
     tuple[str, str | None, str | None, str, str],
     tuple[
@@ -50,9 +55,20 @@ _CLIENT_CONTEXT_CACHE: OrderedDict[
 ] = OrderedDict()
 
 
-def _file_stat(path: str | Path) -> _StatKey:
-    st = os.stat(path)
-    return (st.st_mtime_ns, st.st_ino, st.st_size)
+def _file_stat(path: str | Path, *, cache_stat: bool = False) -> _StatKey:
+    resolved = os.fspath(path)
+    if cache_stat:
+        now = time.monotonic()
+        cached = _STAT_CACHE.get(resolved)
+        if cached is not None and now - cached[0] < _STAT_CACHE_TTL:
+            return cached[1]
+    st = os.stat(resolved)
+    key = (st.st_mtime_ns, st.st_ino, st.st_size)
+    if cache_stat:
+        if len(_STAT_CACHE) >= 256:
+            _STAT_CACHE.clear()
+        _STAT_CACHE[resolved] = (time.monotonic(), key)
+    return key
 
 
 def _cache_get_or_load(
@@ -60,15 +76,39 @@ def _cache_get_or_load(
     cache_key: Any,
     stat_key: Any,
     loader: Callable[[], _T],
+    *,
+    fresh_stat_key: Callable[[], Any] | None = None,
 ) -> _T:
     with _CREDENTIAL_CACHE_LOCK:
         entry = cache.get(cache_key)
         if entry is not None and entry[0] == stat_key:
             cache.move_to_end(cache_key)
             return entry[1]
-    value = loader()
+        seen = entry[0] if entry is not None else None
+    stable = True
+    if fresh_stat_key is None:
+        value = loader()
+        loaded_stat_key = stat_key
+    else:
+        # stat_key may come from the short-lived TTL stat cache. Never tag a
+        # freshly loaded value with a stale signature: stat without TTL caching
+        # around the load so the stored signature matches the loaded bytes.
+        stable = False
+        for _ in range(3):
+            before = fresh_stat_key()
+            value = loader()
+            loaded_stat_key = fresh_stat_key()
+            if before == loaded_stat_key:
+                stable = True
+                break
+    if not stable:
+        return value
     with _CREDENTIAL_CACHE_LOCK:
-        cache[cache_key] = (stat_key, value)
+        existing = cache.get(cache_key)
+        # Store the freshly loaded snapshot unless another thread installed a
+        # newer entry while we were loading.
+        if existing is None or existing[0] == seen or existing[0] == loaded_stat_key:
+            cache[cache_key] = (loaded_stat_key, value)
         cache.move_to_end(cache_key)
         while len(cache) > _CREDENTIAL_CACHE_MAX_ENTRIES:
             cache.popitem(last=False)
@@ -81,6 +121,7 @@ def _clear_credential_cache() -> None:
         _PRIVATE_KEY_CACHE.clear()
         _PUBLIC_KEY_CACHE.clear()
         _CLIENT_CONTEXT_CACHE.clear()
+        _STAT_CACHE.clear()
 
 
 def _canonical(value: Mapping[str, Any]) -> bytes:
@@ -107,13 +148,14 @@ def _load_private_key(path: str | Path) -> Ed25519PrivateKey:
     return key
 
 
-def _private_key(path: str | Path) -> Ed25519PrivateKey:
+def _private_key(path: str | Path, *, cache_stat: bool = False) -> Ed25519PrivateKey:
     resolved = os.fspath(path)
     return _cache_get_or_load(
         _PRIVATE_KEY_CACHE,
         resolved,
-        _file_stat(resolved),
+        _file_stat(resolved, cache_stat=cache_stat),
         lambda: _load_private_key(resolved),
+        fresh_stat_key=lambda: _file_stat(resolved),
     )
 
 
@@ -124,13 +166,14 @@ def _load_public_key(path: str | Path) -> Ed25519PublicKey:
     return key
 
 
-def _public_key(path: str | Path) -> Ed25519PublicKey:
+def _public_key(path: str | Path, *, cache_stat: bool = False) -> Ed25519PublicKey:
     resolved = os.fspath(path)
     return _cache_get_or_load(
         _PUBLIC_KEY_CACHE,
         resolved,
-        _file_stat(resolved),
+        _file_stat(resolved, cache_stat=cache_stat),
         lambda: _load_public_key(resolved),
+        fresh_stat_key=lambda: _file_stat(resolved),
     )
 
 
@@ -206,26 +249,36 @@ def _build_client_context(
     return context
 
 
-def _client_context(args: argparse.Namespace) -> ssl.SSLContext:
+def _client_context(args: argparse.Namespace, *, cache_stat: bool = False) -> ssl.SSLContext:
     ca_path = os.fspath(args.ca_file)
     cert_path = None if args.no_client_cert else os.fspath(args.client_cert)
     key_path = None if args.no_client_cert else os.fspath(args.client_key)
     cache_key = (ca_path, cert_path, key_path)
     stat_key = (
-        (_file_stat(ca_path),)
+        (_file_stat(ca_path, cache_stat=cache_stat),)
         if cert_path is None or key_path is None
-        else (_file_stat(ca_path), _file_stat(cert_path), _file_stat(key_path))
+        else (
+            _file_stat(ca_path, cache_stat=cache_stat),
+            _file_stat(cert_path, cache_stat=cache_stat),
+            _file_stat(key_path, cache_stat=cache_stat),
+        )
+    )
+    stat_paths = (
+        (ca_path,)
+        if cert_path is None or key_path is None
+        else (ca_path, cert_path, key_path)
     )
     return _cache_get_or_load(
         _CLIENT_CONTEXT_CACHE,
         cache_key,
         stat_key,
         lambda: _build_client_context(ca_path, cert_path, key_path),
+        fresh_stat_key=lambda: tuple(_file_stat(path) for path in stat_paths),
     )
 
 
 def _client_credentials(
-    args: argparse.Namespace,
+    args: argparse.Namespace, *, cache_stat: bool = False
 ) -> tuple[ssl.SSLContext, Ed25519PrivateKey, Ed25519PublicKey]:
     ca_path = os.fspath(args.ca_file)
     cert_path = None if args.no_client_cert else os.fspath(args.client_cert)
@@ -238,16 +291,17 @@ def _client_credentials(
         if cert_path is None or key_path is None
         else (ca_path, cert_path, key_path, signing_path, verify_path)
     )
-    stat_key = tuple(_file_stat(path) for path in stat_paths)
+    stat_key = tuple(_file_stat(path, cache_stat=cache_stat) for path in stat_paths)
     return _cache_get_or_load(
         _CREDENTIAL_CACHE,
         cache_key,
         stat_key,
         lambda: (
-            _build_client_context(ca_path, cert_path, key_path),
-            _load_private_key(signing_path),
-            _load_public_key(verify_path),
+            _client_context(args),
+            _private_key(signing_path),
+            _public_key(verify_path),
         ),
+        fresh_stat_key=lambda: tuple(_file_stat(path) for path in stat_paths),
     )
 
 
@@ -362,7 +416,7 @@ def _native_open(
     try:
         if track is not None:
             track(raw)
-        context, signing_key, verify_key = _client_credentials(args)
+        context, signing_key, verify_key = _client_credentials(args, cache_stat=True)
         connection = context.wrap_socket(raw, server_hostname=args.proxy_server_name)
         if track is not None:
             track(connection)

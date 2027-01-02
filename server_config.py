@@ -10,6 +10,8 @@ import os
 import re
 import ssl
 import stat
+import threading
+from collections import OrderedDict
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -23,6 +25,54 @@ from proxy_runtime import PROTOCOL_VERSION
 LIMIT = 262144
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,159}\Z")
 VERSION = (Path(__file__).resolve().parent / "VERSION").read_text().strip()
+
+_TLS_CONTEXT_CACHE: OrderedDict[tuple, ssl.SSLContext] = OrderedDict()
+_TLS_CONTEXT_CACHE_LOCK = threading.Lock()
+_TLS_CONTEXT_CACHE_MAX = 32
+
+
+def _file_signature(path: str) -> tuple[int, int, int]:
+    st = os.stat(path)
+    return (st.st_mtime_ns, st.st_ino, st.st_size)
+
+
+def _tls_context(ca_file: str, server_cert: str, server_key: str) -> ssl.SSLContext:
+    """Reuse the built SSLContext when cert/key/CA files are unchanged on reload."""
+    import hashlib
+
+    def content_digest(path: str) -> bytes:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).digest()
+
+    key = (
+        ca_file,
+        _file_signature(ca_file),
+        content_digest(ca_file),
+        server_cert,
+        _file_signature(server_cert),
+        content_digest(server_cert),
+        server_key,
+        _file_signature(server_key),
+        content_digest(server_key),
+    )
+    with _TLS_CONTEXT_CACHE_LOCK:
+        ctx = _TLS_CONTEXT_CACHE.get(key)
+        if ctx is not None:
+            _TLS_CONTEXT_CACHE.move_to_end(key)
+            return ctx
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+    ctx.set_alpn_protocols([PROTOCOL_VERSION])
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    ctx.verify_flags |= ssl.VERIFY_X509_STRICT
+    ctx.load_cert_chain(server_cert, server_key)
+    ctx.load_verify_locations(ca_file)
+    with _TLS_CONTEXT_CACHE_LOCK:
+        _TLS_CONTEXT_CACHE[key] = ctx
+        _TLS_CONTEXT_CACHE.move_to_end(key)
+        while len(_TLS_CONTEXT_CACHE) > _TLS_CONTEXT_CACHE_MAX:
+            _TLS_CONTEXT_CACHE.popitem(last=False)
+    return ctx
 
 
 def unique(pairs):
@@ -182,13 +232,7 @@ def load(path, *, allow_test=False):
         keys[digest] = key
     for k in ["ca_file", "server_cert", "server_key", "proxy_signing_key"]:
         read_file(v[k], secret=k.endswith("key"))
-    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    ctx.minimum_version = ssl.TLSVersion.TLSv1_3
-    ctx.set_alpn_protocols([PROTOCOL_VERSION])
-    ctx.verify_mode = ssl.CERT_REQUIRED
-    ctx.verify_flags |= ssl.VERIFY_X509_STRICT
-    ctx.load_cert_chain(v["server_cert"], v["server_key"])
-    ctx.load_verify_locations(v["ca_file"])
+    ctx = _tls_context(v["ca_file"], v["server_cert"], v["server_key"])
     # Allow TLS 1.3 resumption while keeping mTLS client cert verification and
     # per-connection Ed25519 challenge binding active on every session.
     cert = x509.load_pem_x509_certificate(read_file(v["server_cert"]))
